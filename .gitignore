@@ -1,0 +1,18 @@
+# Only reviewed public project paths belong in the source repository.
+# Keep local Anki profiles, config overrides, screenshots and builds out of Git.
+/*
+!/.gitignore
+!/README.md
+!/build.py
+!/ankisync/
+/ankisync/*
+!/ankisync/__init__.py
+!/ankisync/__main__.py
+!/ankisync/config.json
+!/ankisync/manifest.json
+!/ankisync/repository.py
+!/ankisync/snapshot.py
+!/ankisync/ui.py
+!/tests/
+/tests/*
+!/tests/test_ankisync.py
