@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SCHEMA = 1
 DB_NAME = "collection.anki2"
 MEDIA = "collection.media"
@@ -122,12 +122,13 @@ def copy_database(source: Path, destination: Path, *, collection=None) -> None:
         _sqlite_backup(source, destination)
 
 
-def inspect_database(path: Path) -> dict:
-    # Anki uses unicase in the schema. quick_check doesn't compare index order.
-    def unicase(a, b):
-        a, b = a.casefold(), b.casefold()
-        return (a > b) - (a < b)
+def unicase(a, b):
+    # SQLite needs this name for Anki's schema, even when reading by numeric ID.
+    a, b = a.casefold(), b.casefold()
+    return (a > b) - (a < b)
 
+
+def inspect_database(path: Path) -> dict:
     with closing(_readonly(path, immutable=True)) as db:
         db.create_collation("unicase", unicase)
         db.execute("PRAGMA trusted_schema=OFF")

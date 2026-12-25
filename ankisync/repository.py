@@ -17,8 +17,8 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
-from .snapshot import (ADDONS, DB_NAME, MANIFEST, MEDIA, BackupError, Source,
-                       build, component, profile_folder, verify)
+from .snapshot import (ADDONS, DB_NAME, MANIFEST, MEDIA, SCHEMA, BackupError, Source,
+                       build, component, digest, inspect_database, profile_folder, verify)
 
 MAIN = "refs/heads/main"
 REMOTE = "refs/ankisync/download"
@@ -60,7 +60,7 @@ def _check_private(repo: str):
         raise BackupError(f"Could not check repository visibility on GitHub. {exc}") from exc
 
 
-def _git(directory: Path, *args: str, work: Path = None, timeout=120) -> str:
+def _git(directory: Path, *args: str, work: Path = None, timeout=120, output=None) -> str:
     # Finder-launched applications may not have Homebrew on PATH.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     if os.name != "nt":
@@ -83,7 +83,8 @@ def _git(directory: Path, *args: str, work: Path = None, timeout=120) -> str:
         env["GIT_INDEX_FILE"] = str(work.parent / "index")
     try:
         result = subprocess.run(cmd + list(args), cwd=str(work or directory.parent),
-                                stdin=subprocess.DEVNULL, capture_output=True, env=env,
+                                stdin=subprocess.DEVNULL, stdout=output or subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                                 timeout=timeout)
     except subprocess.TimeoutExpired as exc:
@@ -95,7 +96,7 @@ def _git(directory: Path, *args: str, work: Path = None, timeout=120) -> str:
         if "non-fast-forward" in msg or "fetch first" in msg or "rejected" in msg:
             raise BackupError("The remote has changed. Download a copy before pushing again.")
         raise BackupError("Git failed. " + (msg[-560:] or args[0]))
-    return result.stdout.decode("utf-8", "replace").strip()
+    return "" if output else result.stdout.decode("utf-8", "replace").strip()
 
 
 def _head(directory: Path) -> str:
@@ -206,6 +207,20 @@ class Repository:
 
     def export(self, commit: str, destination: Path) -> Path:
         return _export(self.git, commit, destination)
+
+    def extract_database(self, commit: str, profile: str, destination: Path) -> None:
+        """Stream just the selected database into private comparison storage."""
+        if not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", commit):
+            raise BackupError("Choose a valid backup.")
+        manifest = _read(self.git, commit)
+        if manifest.get("schema_version") != SCHEMA or manifest.get("profile") != component(profile):
+            raise BackupError("Choose an AnkiSync backup of this profile.")
+        path = (profile_folder(profile) / DB_NAME).as_posix()
+        with destination.open("xb") as output:
+            _git(self.git, "cat-file", "blob", f"{commit}:{path}", output=output)
+        if digest(destination) != manifest.get("database_sha256"):
+            raise BackupError("The collection failed verification.")
+        inspect_database(destination)
 
     def push(self, name: str, commit: str):
         repo = github_repo(name)

@@ -6,7 +6,8 @@ from pathlib import Path
 from ankisync.snapshot import VERSION
 
 ROOT = Path(__file__).resolve().parent
-FILES = ("__init__.py", "manifest.json", "config.json", "snapshot.py", "live.py", "repository.py", "ui.py")
+FILES = ("__init__.py", "manifest.json", "config.json", "snapshot.py", "live.py",
+         "repository.py", "changes.py", "compare_ui.py", "ui.py")
 
 
 def _archive(output, files):

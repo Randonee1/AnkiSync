@@ -14,7 +14,7 @@ from aqt.qt import (
     QRectF, QSize, QStackedWidget, Qt, QUrl, QVBoxLayout, QWidget,
 )
 from aqt.theme import theme_manager
-from aqt.utils import showWarning
+from aqt.utils import showWarning, tooltip
 
 from .live import copy_live, pending_requests, storage_path
 from .repository import Repository, github_repo
@@ -35,6 +35,11 @@ def _sync_start():
 def _sync_finish():
     global _syncing
     _syncing = False
+
+
+def _check_ready(col):
+    if not col or mw.col is not col or _syncing or mw.media_syncer.is_syncing():
+        raise BackupError("Wait for Anki to finish syncing and check the active profile.")
 
 
 def _stop_session():
@@ -246,19 +251,26 @@ def _theme(dark):
                   font-size:14px;font-weight:500;padding:0 10px;border-radius:8px;}}
     QPushButton#icon {{padding:0;}}
     QPushButton:hover {{color:{ink};background:{hover};}}
-    QPushButton:focus, QLineEdit:focus, QListWidget:focus {{border:1px solid {accent};}}
+    QPushButton:focus, QLineEdit:focus, QListWidget:focus, QListView#notes:focus {{border:1px solid {accent};}}
     QPushButton#primary {{background:#2862DE;color:white;border-radius:11px;font-weight:600;}}
     QPushButton#primary:hover {{background:#1E55CE;}}
     QPushButton#primary:pressed {{background:#1646AF;}}
     QPushButton#primary:focus {{border:2px solid #90B5FF;}}
     QPushButton:disabled, QPushButton#primary:disabled {{color:{muted};background:{hover};}}
-    QLineEdit, QListWidget {{color:{ink};background:{surface};border:1px solid {line};
+    QLineEdit, QListView#notes, QListWidget, QTextBrowser {{color:{ink};background:{surface};border:1px solid {line};
                             border-radius:9px;font-size:14px;selection-background-color:#245ED6;}}
     QLineEdit {{padding:0 10px;}}
-    QListWidget {{outline:none;padding:4px;}}
-    QListWidget::item {{height:34px;border-radius:6px;padding:0 9px;}}
-    QListWidget::item:hover {{background:{hover};}}
-    QListWidget::item:selected {{background:{selection};color:{accent};}}
+    QComboBox {{color:{ink};background-color:{surface};border:1px solid {line};border-radius:8px;
+                font-size:13px;padding:6px 10px;min-height:18px;}}
+    QComboBox:hover, QComboBox:focus {{border-color:{accent};}}
+    QComboBox::drop-down {{border:none;width:26px;}}
+    QComboBox::down-arrow {{image:none;}}
+    QComboBox QAbstractItemView {{color:{ink};background:{surface};
+                                 selection-color:{accent};selection-background-color:{selection};}}
+    QListView#notes, QListWidget {{outline:none;padding:4px;}}
+    QListView#notes::item, QListWidget::item {{height:34px;border-radius:6px;padding:0 9px;}}
+    QListView#notes::item:hover, QListWidget::item:hover {{background:{hover};}}
+    QListView#notes::item:selected, QListWidget::item:selected {{background:{selection};color:{accent};}}
     """
 
 
@@ -355,8 +367,13 @@ class Panel(QDialog):
         self.empty = _label("No local backups yet")
         layout.addWidget(self.empty, 1)
         layout.addSpacing(16)
-        self.export = _button("Export Backup…", self.export_version, "primary")
-        layout.addWidget(self.export)
+        actions = QHBoxLayout()
+        self.export = _button("Export Backup…", self.export_version)
+        self.changes = _button("View Changes…", self.view_changes, "primary")
+        actions.addWidget(self.export)
+        actions.addSpacing(6)
+        actions.addWidget(self.changes, 1)
+        layout.addLayout(actions)
 
     def _github(self):
         self.cloud, layout = self._page(25, 22)
@@ -401,10 +418,12 @@ class Panel(QDialog):
         self.remote.setFocus()
 
     def _populate(self, rows):
+        self.rows = rows
         self.history.clear()
         self.empty.setVisible(not rows)
         self.history.setVisible(bool(rows))
         self.export.setVisible(bool(rows))
+        self.changes.setVisible(bool(rows))
         self.open_folder.setVisible(bool(rows))
         self.status.setText("Last backup · " + _when(rows[0][1]) if rows else "No local backups yet")
         for oid, date_time, summary in rows:
@@ -417,6 +436,7 @@ class Panel(QDialog):
 
     def _buttons(self):
         self.export.setEnabled(self.history.currentRow() >= 0)
+        self.changes.setEnabled(self.history.currentRow() >= 0)
         active = bool(self.remote.text().strip())
         self.push.setEnabled(active)
         self.download.setEnabled(active)
@@ -468,19 +488,27 @@ class Panel(QDialog):
             self._error(str(exc))
             return None
 
+    def active_collection(self):
+        _check_ready(mw.col)
+        if self.profile != mw.pm.name or self.folder != Path(mw.pm.profileFolder()).resolve():
+            raise BackupError("The active profile changed. Reopen AnkiSync and try again.")
+        return mw.col, Path(mw.pm.collectionPath())
+
+    def backup_source(self):
+        col, database = self.active_collection()
+        return col, Source(database, Path(col.media.dir()), self.profile,
+                           appVersion, addon_inventory(mw.addonManager.all_addon_meta()))
+
     def _save(self, name=""):
-        if (_syncing or mw.media_syncer.is_syncing() or not mw.col or
-                self.profile != mw.pm.name or self.folder != Path(mw.pm.profileFolder()).resolve()):
-            self._error("Wait for Anki to finish syncing and check the active profile.")
+        try:
+            col, source = self.backup_source()
+        except BackupError as exc:
+            self._error(str(exc))
             return
-        col = mw.col
-        source = Source(Path(mw.pm.collectionPath()), Path(col.media.dir()), self.profile,
-                        appVersion, addon_inventory(mw.addonManager.all_addon_meta()))
         repo = self.repo
 
         def worker():
-            if _syncing:
-                raise BackupError("Wait for Anki to finish syncing and try again.")
+            _check_ready(col)
             oid, _, created = repo.save(source, collection=col)
             return oid, created, repo.history()
 
@@ -552,6 +580,20 @@ class Panel(QDialog):
         parent = self._destination()
         if parent:
             self._run(lambda: self.repo.export(oid, parent), self._reveal, self.export, "Exporting…")
+
+    def view_changes(self):
+        from .compare_ui import ChangesDialog
+
+        row = self.history.currentRow()
+        if row < 0:
+            return
+        dialog = ChangesDialog(self, self.rows, row)
+        restored = dialog.exec()
+        if restored:
+            tooltip("Note restored. Use Edit → Undo to revert.", parent=self)
+        if dialog.backup_attempted:
+            self._run(self.repo.history, self._populate)
+        dialog.deleteLater()
 
     def download_remote(self):
         name = self._repo_name()

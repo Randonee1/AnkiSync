@@ -1,8 +1,10 @@
 # AnkiSync
 
-Back up your Anki collection locally. Push a copy to a private GitHub repository when you choose.
+Back up your Anki collection locally, compare versions and restore individual notes. Push a copy to a private GitHub repository when you choose.
 
-[Download AnkiSync](https://github.com/Randonee1/AnkiSync/releases/download/v0.2.0/AnkiSync-0.2.0.ankiaddon) · [Release notes](https://github.com/Randonee1/AnkiSync/releases/latest) · [Backup checker](https://github.com/Randonee1/AnkiSync/releases/download/v0.2.0/ankisync-check.pyz)
+[Download AnkiSync v0.3.0](https://github.com/Randonee1/AnkiSync/releases/download/v0.3.0/AnkiSync-0.3.0.ankiaddon) · [Release notes](https://github.com/Randonee1/AnkiSync/releases/latest) · [Backup checker](https://github.com/Randonee1/AnkiSync/releases/download/v0.3.0/ankisync-check.pyz)
+
+**New in 0.3.0** — [Compare backups and restore a single note](#compare-backups-and-restore-a-note) from History.
 
 ## Quick start
 
@@ -13,13 +15,25 @@ Back up your Anki collection locally. Push a copy to a private GitHub repository
 
 AnkiSync keeps your AnkiWeb settings unchanged. It saves the collection database, including review history, along with media, an add-on list and a verification manifest. It skips duplicate snapshots.
 
-**Upgrading from 0.1.x** — Install the new add-on and restart Anki once. Your existing history and repository settings carry over. The snapshot format is unchanged.
+**Upgrading from 0.1.x or 0.2.x** — Install the new add-on and restart Anki once. Your existing history and repository settings carry over. The snapshot format is unchanged.
 
 ## Find a backup
 
 Open **History**, select a date and choose **Export Backup**. Hover over a date for card, review, media and add-on counts. The folder icon opens the local Git storage location.
 
 History shows the 100 most recent local versions. Older commits stay in Git. Each profile path has its own history, so renaming or moving a profile changes where AnkiSync looks for backups.
+
+## Compare backups and restore a note
+
+1. Open **History**, select a backup and choose **View Changes**. The initial comparison uses the preceding backup. For the oldest listed backup it uses **Current collection** instead.
+2. Use the selectors to compare any two listed versions, or choose **Current collection** on the right to see changes since a backup. **Refresh** captures the current state again. Comparing reads temporary database copies and creates no commits.
+3. Check the counts for added, modified and deleted notes and new or removed review entries. Search by field text, tag, note type or note ID. Select a note to compare fields and tags side by side. Formatting and media references appear as literal markup.
+4. If both backups contain the note, choose **Earlier backup** or **Later backup**. Select **Restore Note** to preview the saved version against the actual note in Anki, including any edits made since the last backup. Choose **Cancel** to leave it alone.
+5. Confirm to restore the fields and tags of this one note. If the note is missing, select a regular destination deck and choose **Recreate Note**. After closing AnkiSync, use **Edit → Undo** in Anki to reverse the restore.
+
+AnkiSync saves a local backup before writing, reusing an identical snapshot if available. It stops if backup fails, the note changed after preview, the ID or GUID conflicts, or the field layout is incompatible. Recovery uses Anki's normal edit operations. A later AnkiWeb sync can propagate the change.
+
+Existing cards keep their scheduling and review history. Anki can generate new cards from restored fields. Recreating a deleted note gives it a new ID and new cards, without its former scheduling or review history. No media files are restored. Use **Export Backup** if you need the original media or the full historical collection.
 
 ## Use GitHub
 
@@ -50,7 +64,7 @@ Backups exclude account preferences, add-on code and configuration, add-on user 
 <details>
 <summary>Verify a backup or create a development copy on Linux</summary>
 
-With Python 3.9+ and the standard SQLite module, run the [backup checker](https://github.com/Randonee1/AnkiSync/releases/download/v0.2.0/ankisync-check.pyz) against an exported folder or a fresh clone. Replace OWNER and the example repository name with your private repository.
+With Python 3.9+ and the standard SQLite module, run the [backup checker](https://github.com/Randonee1/AnkiSync/releases/download/v0.3.0/ankisync-check.pyz) against an exported folder or a fresh clone. Replace OWNER and the example repository name with your private repository.
 
 ```sh
 umask 077
@@ -75,8 +89,7 @@ With Anki closed, the same Python entry point uses SQLite's online backup API di
 
 </details>
 
-<details>
-<summary>Build and test</summary>
+## Build and test
 
 Run from the project root with Git and Python 3.9+.
 
@@ -85,6 +98,4 @@ python3 -m unittest discover -s tests -v
 python3 build.py
 ```
 
-Builds go to `dist/`. Tests use disposable databases and local Git repositories. Install the optional `anki==25.2.7` Python package to include the real collection, undo and reopen test. The desktop interface has been tested on macOS with Anki 25.02.7.
-
-</details>
+Builds go to `dist/`. Tests use disposable databases and local Git repositories. Install the optional `anki==25.2.7` or `anki==26.11` Python package to include the collection, recovery, scheduling and undo tests.
