@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 SCHEMA = 1
 DB_NAME = "collection.anki2"
 MEDIA = "collection.media"
@@ -29,6 +29,10 @@ BLOCKED = {".git", ".gitmodules", ".gitattributes", ".gitignore"}
 
 class BackupError(Exception):
     """An error that may be shown to the user."""
+
+
+class DatabaseBusy(BackupError):
+    """The source SQLite database could not be read within the retry window."""
 
 
 @dataclass(frozen=True)
@@ -79,30 +83,43 @@ def digest(path: Path) -> str:
 
 def _readonly(path: Path, immutable=False):
     flags = "?mode=ro" + ("&immutable=1" if immutable else "")
-    return sqlite3.connect(path.resolve().as_uri() + flags, uri=True, timeout=3)
+    return sqlite3.connect(path.resolve().as_uri() + flags, uri=True, timeout=0.1)
 
 
-def copy_database(source: Path, destination: Path) -> None:
+def _sqlite_backup(source: Path, destination: Path, timeout=10.0) -> None:
     """The SQLite backup API incorporates committed WAL changes into one new file."""
     if source.is_symlink() or not source.is_file() or destination.exists():
         raise BackupError("The collection is unavailable or the destination already exists.")
-    blocked_at = None
+    deadline = time.monotonic() + timeout
 
     def progress(status, remaining, total):
-        nonlocal blocked_at
-        if status in (5, 6):  # SQLITE_BUSY / SQLITE_LOCKED
-            if blocked_at is None:
-                blocked_at = time.monotonic()
-            elif time.monotonic() - blocked_at > 10:
-                raise BackupError("The collection is busy. Wait for Anki to finish syncing and try again.")
-        else:
-            blocked_at = None
+        if (status & 0xff) in (5, 6) and time.monotonic() >= deadline:
+            raise DatabaseBusy("The collection is locked. Open the matching profile with "
+                               "AnkiSync enabled, or close Anki and try again.")
 
-    with closing(_readonly(source)) as db, closing(sqlite3.connect(str(destination))) as copy:
-        db.backup(copy, pages=256, progress=progress, sleep=0.1)
-        # Change only the copy. No sidecar files should be needed on another device.
-        if copy.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
-            raise BackupError("Could not create a standalone database.")
+    destination.touch(mode=0o600, exist_ok=False)
+    try:
+        with closing(_readonly(source)) as db, closing(sqlite3.connect(str(destination))) as copy:
+            db.backup(copy, pages=256, progress=progress, sleep=0.1)
+            # Change only the copy. No sidecar files should be needed on another device.
+            if copy.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+                raise BackupError("Could not create a standalone database.")
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
+
+
+def copy_database(source: Path, destination: Path, *, collection=None) -> None:
+    """Use the active add-on for open profiles and SQLite for offline collections."""
+    # The standalone verifier only reads completed snapshots and omits this module.
+    from .live import copy_live, request_copy
+
+    if source.is_symlink() or not source.is_file() or destination.exists() or destination.is_symlink():
+        raise BackupError("The collection is unavailable or the destination already exists.")
+    if collection is not None:
+        copy_live(collection, source, destination)
+    elif not request_copy(source, destination):
+        _sqlite_backup(source, destination)
 
 
 def inspect_database(path: Path) -> dict:
@@ -149,7 +166,7 @@ def _media_files(root: Path) -> dict:
     return inventory
 
 
-def build(source: Source, root: Path) -> dict:
+def build(source: Source, root: Path, *, collection=None) -> dict:
     """Build a clean snapshot in a private, empty staging directory."""
     if any(root.iterdir()):
         raise BackupError("The staging folder must be empty.")
@@ -158,7 +175,7 @@ def build(source: Source, root: Path) -> dict:
     media = root / profile / MEDIA
     media.mkdir(parents=True)
     files = _media_files(source.media)
-    copy_database(source.database, db)
+    copy_database(source.database, db, collection=collection)
     counts = inspect_database(db)
     hashes = {}
     total = 0

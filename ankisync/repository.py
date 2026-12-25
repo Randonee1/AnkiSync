@@ -174,7 +174,7 @@ class Repository:
             result.append((oid, datetime.fromtimestamp(int(timestamp)), title))
         return result
 
-    def save(self, source: Source):
+    def save(self, source: Source, *, collection=None):
         if not WRITE_LOCK.acquire(blocking=False):
             raise BackupError("A backup is already in progress.")
         try:
@@ -182,7 +182,7 @@ class Repository:
             with tempfile.TemporaryDirectory(dir=self.root) as tmp:
                 stage = Path(tmp) / "data"
                 stage.mkdir()
-                manifest = build(source, stage)
+                manifest = build(source, stage, collection=collection)
                 parent = _head(self.git)
                 if parent:
                     old = _read(self.git, parent)

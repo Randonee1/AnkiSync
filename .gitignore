@@ -9,6 +9,7 @@
 !/ankisync/__init__.py
 !/ankisync/__main__.py
 !/ankisync/config.json
+!/ankisync/live.py
 !/ankisync/manifest.json
 !/ankisync/repository.py
 !/ankisync/snapshot.py
@@ -16,3 +17,4 @@
 !/tests/
 /tests/*
 !/tests/test_ankisync.py
+!/tests/test_live.py

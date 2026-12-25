@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from ankisync.repository import Repository, _check_private, _git, _safe_members, github_repo
 from ankisync.snapshot import (
-    ADDONS, DB_NAME, MANIFEST, MEDIA, BackupError, Source, addon_inventory,
+    ADDONS, DB_NAME, MANIFEST, MEDIA, VERSION, BackupError, Source, addon_inventory,
     dev_copy, digest, profile_folder, verify,
 )
 from build import FILES, build_checker, build_package
@@ -186,6 +186,8 @@ class Case(unittest.TestCase):
         cmd = [sys.executable, "-I", str(checker)]
         help_text = subprocess.check_output(cmd + ["--help"], text=True)
         self.assertIn("Verify an AnkiSync backup", help_text)
+        version = subprocess.check_output(cmd + ["--version"], text=True)
+        self.assertEqual(version.strip(), f"AnkiSync {VERSION}")
         error = subprocess.run(cmd + [str(self.root / "missing")], capture_output=True, text=True)
         self.assertEqual(error.returncode, 1)
         self.assertIn("Invalid or incomplete backup", error.stderr)
@@ -253,6 +255,7 @@ class Case(unittest.TestCase):
         with zipfile.ZipFile(archive) as z:
             self.assertEqual(set(z.namelist()), set(FILES))
             self.assertEqual(json.loads(z.read(MANIFEST))["package"], "ankisync")
+            self.assertEqual(json.loads(z.read(MANIFEST))["human_version"], VERSION)
             self.assertIsNone(z.testzip())
 
     def test_standalone_checker_with_normal_git_clone(self):

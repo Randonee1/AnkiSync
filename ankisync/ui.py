@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
+import tempfile
 from datetime import date, timedelta
 from pathlib import Path
 
 from aqt import appVersion, gui_hooks, mw
 from aqt.qt import (
-    QAction, QColor, QDesktopServices, QDialog, QFileDialog, QHBoxLayout,
+    QAction, QColor, QDesktopServices, QDialog, QFileDialog, QFileSystemWatcher, QHBoxLayout,
     QIcon, QLabel, QLineEdit, QLinearGradient, QListWidget, QListWidgetItem,
     QMessageBox, QPainter, QPainterPath, QPen, QPixmap, QPushButton,
     QRectF, QSize, QStackedWidget, Qt, QUrl, QVBoxLayout, QWidget,
@@ -16,10 +16,13 @@ from aqt.qt import (
 from aqt.theme import theme_manager
 from aqt.utils import showWarning
 
+from .live import copy_live, pending_requests, storage_path
 from .repository import Repository, github_repo
-from .snapshot import BackupError, Source, addon_inventory
+from .snapshot import DB_NAME, BackupError, Source, addon_inventory
 
 _syncing = False
+_session = None
+_watcher = None
 CENTER = Qt.AlignmentFlag.AlignCenter
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 
@@ -32,6 +35,66 @@ def _sync_start():
 def _sync_finish():
     global _syncing
     _syncing = False
+
+
+def _stop_session():
+    global _session, _watcher
+    if _watcher:
+        _watcher.deleteLater()
+        _watcher = None
+    if _session:
+        _session.cleanup()
+        _session = None
+
+
+def _start_session():
+    """Serve local snapshot requests only while this profile is open."""
+    global _session, _watcher
+    _stop_session()
+    root = storage_path(Path(mw.pm.profileFolder()))
+    try:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _session = tempfile.TemporaryDirectory(prefix="live-", dir=root)
+        _watcher = QFileSystemWatcher(mw)
+        _watcher.directoryChanged.connect(_serve_requests)
+        if not _watcher.addPath(_session.name):
+            _stop_session()
+        else:
+            _serve_requests()
+    except OSError:
+        # A read-only backup directory must not prevent Anki from opening.
+        _stop_session()
+
+
+def _serve_requests(*_args):
+    if not _session:
+        return
+    for reply in pending_requests(Path(_session.name)):
+        _serve_one(reply)
+
+
+def _serve_one(reply):
+    def finish(status):
+        try:
+            (reply / status).touch(exist_ok=False)
+        except FileNotFoundError:
+            pass  # Request cancelled or profile closed.
+
+    col = mw.col
+    if not col or _syncing or mw.media_syncer.is_syncing():
+        finish("failed")
+        return
+    source = Path(mw.pm.collectionPath())
+
+    def worker():
+        if _syncing or not reply.is_dir():
+            raise BackupError("The collection is unavailable.")
+        copy_live(col, source, reply / DB_NAME)
+
+    def done(future):
+        finish("failed" if future.exception() else "ready")
+
+    mw.taskman.run_in_background(worker, on_done=done, uses_collection=True)
 
 
 def _when(moment, seconds=False):
@@ -205,8 +268,9 @@ class Panel(QDialog):
         self.busy = False
         self.profile = mw.pm.name
         self.folder = Path(mw.pm.profileFolder()).resolve()
-        self.key = hashlib.sha256(str(self.folder).encode()).hexdigest()[:16]
-        self.repo = Repository(self.folder.parent.parent / "AnkiSync" / self.key)
+        root = storage_path(self.folder)
+        self.key = root.name
+        self.repo = Repository(root)
         self.setWindowTitle(f"AnkiSync — {self.profile}")
         self.setObjectName("AnkiSync")
         dark = theme_manager.night_mode
@@ -409,12 +473,15 @@ class Panel(QDialog):
                 self.profile != mw.pm.name or self.folder != Path(mw.pm.profileFolder()).resolve()):
             self._error("Wait for Anki to finish syncing and check the active profile.")
             return
-        source = Source(Path(mw.pm.collectionPath()), Path(mw.col.media.dir()), self.profile,
+        col = mw.col
+        source = Source(Path(mw.pm.collectionPath()), Path(col.media.dir()), self.profile,
                         appVersion, addon_inventory(mw.addonManager.all_addon_meta()))
         repo = self.repo
 
         def worker():
-            oid, _, created = repo.save(source)
+            if _syncing:
+                raise BackupError("Wait for Anki to finish syncing and try again.")
+            oid, _, created = repo.save(source, collection=col)
             return oid, created, repo.history()
 
         def done(result):
@@ -531,3 +598,5 @@ def install():
     mw.addonManager.setConfigAction(__name__, show_panel)
     gui_hooks.sync_will_start.append(_sync_start)
     gui_hooks.sync_did_finish.append(_sync_finish)
+    gui_hooks.profile_did_open.append(_start_session)
+    gui_hooks.profile_will_close.append(_stop_session)

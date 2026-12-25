@@ -5,11 +5,12 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from .snapshot import BackupError, dev_copy, verify
+from .snapshot import VERSION, BackupError, dev_copy, verify
 
 
 def main():
     cli = argparse.ArgumentParser(description="Verify an AnkiSync backup and optionally create a working copy.")
+    cli.add_argument("--version", action="version", version=f"AnkiSync {VERSION}")
     cli.add_argument("snapshot", type=Path, help="Root of the cloned or exported backup")
     cli.add_argument("--copy-to", type=Path, help="New folder for the collection and media")
     args = cli.parse_args()
