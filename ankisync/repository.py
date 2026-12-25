@@ -26,12 +26,17 @@ WRITE_LOCK = threading.Lock()
 GITHUB = re.compile(r"(?:(?:https://|git@)github\.com[/:])?([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)")
 
 
+def describe(cards: int, reviews: int, files: int, addons: int) -> str:
+    counts = ((cards, "card"), (reviews, "review"), (files, "media file"), (addons, "add-on"))
+    return " · ".join(f"{count:,} {name}{'' if count == 1 else 's'}" for count, name in counts)
+
+
 def github_repo(text: str) -> str:
     """Accept a GitHub link, SSH URL or owner/repo. Use SSH, never persist secrets."""
     value = text.strip().rstrip("/").removesuffix(".git")
     match = GITHUB.fullmatch(value)
     if not match or match[2] in (".", "..") or match[1].startswith("-"):
-        raise BackupError("请填写 GitHub 仓库地址，例如 owner/anki-data。")
+        raise BackupError("Enter a GitHub repository such as owner/anki-data.")
     return match[1] + "/" + match[2]
 
 
@@ -46,13 +51,13 @@ def _check_private(repo: str):
             context = ssl.create_default_context()
         req = urllib.request.Request(url, headers={"User-Agent": "AnkiSync"})
         with urllib.request.urlopen(req, timeout=12, context=context):
-            raise BackupError("此仓库可公开访问。为保护学习数据，已阻止推送。请使用私有仓库。")
+            raise BackupError("This repository is public. Choose a private repository to protect your collection.")
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return
-        raise BackupError(f"无法检查仓库可见性（HTTP {exc.code}）。请稍后重试。") from exc
+        raise BackupError(f"Could not check repository visibility (HTTP {exc.code}). Try again later.") from exc
     except OSError as exc:
-        raise BackupError(f"无法连接 GitHub 检查仓库可见性，已停止上传。{exc}") from exc
+        raise BackupError(f"Could not check repository visibility on GitHub. {exc}") from exc
 
 
 def _git(directory: Path, *args: str, work: Path = None, timeout=120) -> str:
@@ -62,7 +67,7 @@ def _git(directory: Path, *args: str, work: Path = None, timeout=120) -> str:
         env["PATH"] = env.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
     git = shutil.which("git", path=env.get("PATH"))
     if not git:
-        raise BackupError("未找到 Git。请先安装 Git，再重新打开 Anki。")
+        raise BackupError("Git was not found. Install Git and restart Anki.")
     env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1",
                GIT_CONFIG_GLOBAL=os.devnull, GIT_AUTHOR_NAME="AnkiSync",
                GIT_AUTHOR_EMAIL="ankisync@localhost", GIT_COMMITTER_NAME="AnkiSync",
@@ -82,14 +87,14 @@ def _git(directory: Path, *args: str, work: Path = None, timeout=120) -> str:
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                                 timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        raise BackupError("Git 操作超时，请检查网络后重试。") from exc
+        raise BackupError("Git timed out. Check your connection and try again.") from exc
     if result.returncode:
         msg = result.stderr.decode("utf-8", "replace").strip()
         if "Permission denied" in msg or "Host key verification failed" in msg:
-            raise BackupError("SSH 验证失败。请在终端确认 ssh -T git@github.com 可正常登录。")
+            raise BackupError("SSH authentication failed. Test your connection with ssh -T git@github.com.")
         if "non-fast-forward" in msg or "fetch first" in msg or "rejected" in msg:
-            raise BackupError("远程有其他版本，已停止推送。请先下载远程副本进行核对。")
-        raise BackupError("Git 操作失败：" + (msg[-560:] or args[0]))
+            raise BackupError("The remote has changed. Download a copy before pushing again.")
+        raise BackupError("Git failed. " + (msg[-560:] or args[0]))
     return result.stdout.decode("utf-8", "replace").strip()
 
 
@@ -111,18 +116,18 @@ def _safe_members(archive, profile):
         name = entry.filename
         if (name not in exact and not name.startswith(prefix + MEDIA + "/")) or (
                 (entry.external_attr >> 16) & 0o170000) == 0o120000:
-            raise BackupError("备份含有预期之外的文件，已停止导出。")
+            raise BackupError("This backup contains unexpected files. Export stopped.")
         parts = [component(p) for p in name.split("/")]
         key = "/".join(parts).casefold()
         if key in seen:
-            raise BackupError("备份中存在重复路径。")
+            raise BackupError("This backup contains duplicate paths.")
         seen.add(key)
         yield entry, Path(*parts)
 
 
 def _export(directory: Path, commit: str, parent: Path) -> Path:
     if not re.fullmatch(r"[a-f0-9]{40,64}", commit):
-        raise BackupError("请选择有效的备份版本。")
+        raise BackupError("Choose a valid backup.")
     with tempfile.TemporaryDirectory(dir=directory.parent) as temp:
         archive = Path(temp) / "snapshot.zip"
         _git(directory, "archive", "--format=zip", "-0", "--output=" + str(archive), commit)
@@ -162,12 +167,16 @@ class Repository:
         result = []
         for line in lines.splitlines():
             oid, timestamp, title = line.split("\t", 2)
+            # Render the four counters from v0.1.0 in English without rewriting history.
+            counters = re.findall(r"(?:^| · )([0-9]+(?:,[0-9]{3})*) ", title)
+            if len(counters) == 4:
+                title = describe(*(int(count.replace(",", "")) for count in counters))
             result.append((oid, datetime.fromtimestamp(int(timestamp)), title))
         return result
 
     def save(self, source: Source):
         if not WRITE_LOCK.acquire(blocking=False):
-            raise BackupError("已有备份任务在运行。")
+            raise BackupError("A backup is already in progress.")
         try:
             self._init()
             with tempfile.TemporaryDirectory(dir=self.root) as tmp:
@@ -178,21 +187,20 @@ class Repository:
                 if parent:
                     old = _read(self.git, parent)
                     if old["profile"] != manifest["profile"]:
-                        raise BackupError("此备份目录属于另一个账户。")
+                        raise BackupError("This backup folder belongs to another profile.")
                     if dict(old, created_at=None) == dict(manifest, created_at=None):
                         return parent, old, False
                 _git(self.git, "add", "--force", "--all", "--", ".", work=stage)
                 tree = _git(self.git, "write-tree", work=stage)
                 n = manifest["statistics"]
-                summary = ("{cards:,} 张卡片 · {reviews:,} 次复习 · {media_files:,} 个媒体"
-                           " · {addons:,} 个插件").format(**n)
+                summary = describe(n["cards"], n["reviews"], n["media_files"], n["addons"])
                 ancestry = ["-p", parent] if parent else []
                 oid = _git(self.git, "commit-tree", tree, *ancestry, "-m", summary)
                 # Compare-and-swap also guards against another Anki process.
                 _git(self.git, "update-ref", MAIN, oid, parent)
                 return oid, manifest, True
         except sqlite3.DatabaseError as exc:
-            raise BackupError(f"无法建立 SQLite 快照，请检查数据库或稍后重试。{exc}") from exc
+            raise BackupError(f"Could not back up the collection. {exc}") from exc
         finally:
             WRITE_LOCK.release()
 
@@ -206,15 +214,15 @@ class Repository:
 
     def _send(self, url: str, commit: str):
         if not commit or commit != _head(self.git):
-            raise BackupError("本地版本有变化，请重新备份。")
+            raise BackupError("The local version changed. Create another backup before pushing.")
         refs = _git(self.git, "ls-remote", "--heads", "--", url)
         remote = {line.split()[1]: line.split()[0] for line in refs.splitlines()}
         if remote and MAIN not in remote:
-            raise BackupError("请使用空的私有仓库，或已有 AnkiSync 备份的 main 分支。")
+            raise BackupError("Choose an empty private repository or one with AnkiSync backups on main.")
         if remote.get(MAIN) == commit:
             return
         if remote and remote[MAIN] not in _git(self.git, "rev-list", commit).splitlines():
-            raise BackupError("远程 main 分支存在独立修改，已停止推送。请先下载副本核对。")
+            raise BackupError("The remote main branch has different changes. Download a copy before pushing.")
         # A normal, non-forced push still protects against races after ls-remote.
         _git(self.git, "push", "--", url, commit + ":" + MAIN, timeout=300)
 

@@ -1,22 +1,27 @@
-"""Anki 25.02.7 / Qt 6 integration. All access to mw stays on the UI thread."""
+"""Compact AnkiSync dialog for Anki Desktop (Qt 6)."""
 
 from __future__ import annotations
 
 import hashlib
+from datetime import date, timedelta
 from pathlib import Path
 
 from aqt import appVersion, gui_hooks, mw
 from aqt.qt import (
     QAction, QColor, QDesktopServices, QDialog, QFileDialog, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMessageBox, QPainter, QPalette, QPen,
-    QPixmap, QPushButton, QRectF, Qt, QTreeWidget, QTreeWidgetItem, QUrl, QVBoxLayout,
+    QIcon, QLabel, QLineEdit, QLinearGradient, QListWidget, QListWidgetItem,
+    QMessageBox, QPainter, QPainterPath, QPen, QPixmap, QPushButton,
+    QRectF, QSize, QStackedWidget, Qt, QUrl, QVBoxLayout, QWidget,
 )
+from aqt.theme import theme_manager
 from aqt.utils import showWarning
 
 from .repository import Repository, github_repo
-from .snapshot import VERSION, BackupError, Source, addon_inventory
+from .snapshot import BackupError, Source, addon_inventory
 
 _syncing = False
+CENTER = Qt.AlignmentFlag.AlignCenter
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 
 
 def _sync_start():
@@ -29,87 +34,168 @@ def _sync_finish():
     _syncing = False
 
 
-def _emblem():
-    pix = QPixmap(96, 96)
+def _when(moment, seconds=False):
+    today = date.today()
+    if moment.date() == today:
+        day = "Today"
+    elif moment.date() == today - timedelta(days=1):
+        day = "Yesterday"
+    else:
+        day = f"{MONTHS[moment.month - 1]} {moment.day}"
+        if moment.year != today.year:
+            day += f", {moment.year}"
+    return day + " at " + moment.strftime("%H:%M:%S" if seconds else "%H:%M")
+
+
+def _layers(dark):
+    """Two offset flashcards. Draw on a high-density surface for Retina displays."""
+    pix = QPixmap(192, 168)
     pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor("#2365DB"))
-    p.drawRoundedRect(QRectF(0, 0, 96, 96), 24, 24)
-    pen = QPen(QColor("#A8CCFF"), 5)
+    p.scale(2, 2)
+    p.translate(48, 42)
+    for x, y, rotation, start, end in [
+        (-9, -4, -15, "#A4D7FF", "#5088ED"),
+        (7, 3, 9, "#418DFF", "#2852DF"),
+    ]:
+        p.save()
+        p.translate(x, y)
+        p.rotate(rotation)
+        p.setPen(Qt.PenStyle.NoPen)
+        for i in range(5, 0, -1):
+            p.setBrush(QColor(5, 31, 90, 6 if not dark else 11))
+            p.drawRoundedRect(QRectF(-27-i/2, -27, 54+i, 56+i), 12, 12)
+        gradient = QLinearGradient(-18, -30, 14, 30)
+        gradient.setColorAt(0, QColor(start))
+        gradient.setColorAt(1, QColor(end))
+        p.setBrush(gradient)
+        p.setPen(QPen(QColor(255, 255, 255, 80), 1))
+        p.drawRoundedRect(QRectF(-27, -30, 54, 60), 11, 11)
+        p.restore()
+    p.translate(7, 3)
+    p.rotate(9)
+    pen = QPen(QColor("white"), 3.0)
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     p.setPen(pen)
-    p.drawLine(22, 61, 47, 75)
-    p.drawLine(47, 75, 74, 61)
-    p.drawLine(22, 47, 47, 61)
-    p.drawLine(47, 61, 74, 47)
-    pen.setColor(QColor("#FFFFFF"))
-    p.setPen(pen)
-    for start, end in [((22, 33), (47, 19)), ((47, 19), (74, 33)),
-                       ((74, 33), (47, 47)), ((47, 47), (22, 33))]:
-        p.drawLine(*start, *end)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    arrow = QPainterPath()
+    arrow.moveTo(-13, -3)
+    arrow.cubicTo(-10, -15, 6, -17, 12, -5)
+    arrow.moveTo(12, -12)
+    arrow.lineTo(12, -5)
+    arrow.lineTo(5, -5)
+    p.drawPath(arrow)
+    p.rotate(180)
+    p.drawPath(arrow)
     p.end()
     pix.setDevicePixelRatio(2)
     return pix
 
 
+def _icon(name, color):
+    pix = QPixmap(40, 40)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.scale(2, 2)
+    pen = QPen(QColor(color), 1.65)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    path = QPainterPath()
+    if name == "history":
+        path.moveTo(2, 3)
+        path.lineTo(2, 8)
+        path.lineTo(6.5, 8)
+        path.moveTo(2.5, 7)
+        path.cubicTo(5, 0, 17.5, 0, 17.5, 10)
+        path.cubicTo(17.5, 19, 5, 20.5, 2.5, 12)
+        path.moveTo(10, 6)
+        path.lineTo(10, 10)
+        path.lineTo(13, 12)
+    elif name == "branch":
+        for x, y in ((5, 4.5), (5, 15.5), (15, 5)):
+            p.drawEllipse(QRectF(x-2.25, y-2.25, 4.5, 4.5))
+        path.moveTo(5, 7)
+        path.lineTo(5, 13)
+        path.moveTo(15, 7.5)
+        path.cubicTo(15, 12, 8, 9, 6, 13)
+    elif name == "back":
+        path.moveTo(12.5, 3)
+        path.lineTo(5.5, 10)
+        path.lineTo(12.5, 17)
+    elif name == "folder":
+        path.moveTo(2, 7)
+        path.lineTo(18, 7)
+        path.lineTo(18, 15)
+        path.quadTo(18, 16.5, 16.5, 16.5)
+        path.lineTo(3.5, 16.5)
+        path.quadTo(2, 16.5, 2, 15)
+        path.lineTo(2, 5)
+        path.quadTo(2, 3.5, 3.5, 3.5)
+        path.lineTo(8, 3.5)
+        path.lineTo(10, 5.5)
+        path.lineTo(16.5, 5.5)
+        path.quadTo(18, 5.5, 18, 7)
+    p.drawPath(path)
+    p.end()
+    pix.setDevicePixelRatio(2)
+    return QIcon(pix)
+
+
 def _label(text, role=""):
-    widget = QLabel()
-    widget.setTextFormat(Qt.TextFormat.PlainText)
-    widget.setText(text)
-    widget.setObjectName(role)
-    return widget
+    label = QLabel()
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setObjectName(role)
+    label.setText(text)
+    label.setAlignment(CENTER)
+    return label
 
 
-def _button(text, callback, role=""):
+def _button(text, callback, role="action", tooltip=""):
     button = QPushButton(text)
     button.setObjectName(role)
     button.setAutoDefault(False)
     button.setCursor(Qt.CursorShape.PointingHandCursor)
+    button.setFixedHeight(42 if role == "primary" else 32)
     button.clicked.connect(callback)
+    if tooltip:
+        button.setToolTip(tooltip)
+        button.setAccessibleName(text or tooltip)
     return button
 
 
-def _row(layout, *parts):
-    row = QHBoxLayout()
-    row.setSpacing(10)
-    for part in parts:
-        if part is None:
-            row.addStretch()
-        else:
-            row.addWidget(part)
-    layout.addLayout(row)
-
-
 def _theme(dark):
-    bg, panel, ink, sub, line, selected, accent = (
-        ("#20232A", "#2A2E36", "#F1F4FC", "#B3BFD4", "#404750", "#203E68", "#96BCFF")
-        if dark else ("#F7F9FC", "#FFFFFF", "#182538", "#54657C", "#DCE3EE", "#E7F0FF", "#1756BB")
+    bg, surface, ink, muted, line, hover, accent, selection = (
+        ("#1E2025", "#262930", "#F6F7FA", "#B4BBC7", "#40434D", "#313642", "#A8C6FF", "#253F70")
+        if dark else
+        ("#FFFFFF", "#FFFFFF", "#161A23", "#606978", "#D9DFE9", "#F0F4FA", "#255BC5", "#EAF1FF")
     )
     return f"""
     QDialog#AnkiSync {{background:{bg};}}
-    QLabel {{background:transparent;color:{ink};font-size:14px;}}
-    QLabel#title {{font-size:24px;font-weight:700;}}
-    QLabel#heading {{font-size:16px;font-weight:600;}}
-    QLabel#hint, QLabel#status {{font-size:13px;color:{sub};}}
-    QLabel#profile {{font-size:13px;color:{accent};background:{selected};border-radius:12px;padding:6px 12px;}}
-    QPushButton, QLineEdit, QTreeWidget {{
-        background:{panel};color:{ink};font-size:14px;border-radius:8px;border:1px solid {line};
-    }}
-    QPushButton {{padding:7px 15px;min-height:18px;}}
-    QPushButton:hover, QLineEdit:focus {{border-color:{accent};}}
-    QPushButton:pressed {{background:{selected};}}
-    QPushButton#primary {{background:#205ECC;color:white;border-color:#205ECC;font-weight:600;}}
-    QPushButton#primary:hover {{background:#174DAF;}}
-    QPushButton#link {{background:transparent;border:0;color:{accent};padding:3px;}}
-    QPushButton:disabled, QPushButton#primary:disabled {{color:{sub};background:{bg};border-color:{line};}}
-    QLineEdit {{padding:9px 12px;selection-background-color:#2761B8;}}
-    QTreeWidget {{outline:none;padding:0px;font-size:13px;}}
-    QTreeWidget::item {{height:34px;padding:0 8px;border:0;}}
-    QTreeWidget::item:selected {{background:{selected};color:{accent};}}
-    QHeaderView::section {{background:{panel};color:{sub};font-size:12px;font-weight:500;
-        border:0;border-bottom:1px solid {line};padding:8px;}}
+    QLabel {{background:transparent;color:{muted};font-size:13px;}}
+    QLabel#brand {{color:{ink};font-size:25px;font-weight:650;}}
+    QLabel#heading {{color:{ink};font-size:17px;font-weight:600;}}
+    QLabel#field {{color:{ink};font-size:13px;font-weight:500;}}
+    QPushButton {{background:transparent;color:{muted};border:1px solid transparent;
+                  font-size:14px;font-weight:500;padding:0 10px;border-radius:8px;}}
+    QPushButton#icon {{padding:0;}}
+    QPushButton:hover {{color:{ink};background:{hover};}}
+    QPushButton:focus, QLineEdit:focus, QListWidget:focus {{border:1px solid {accent};}}
+    QPushButton#primary {{background:#2862DE;color:white;border-radius:11px;font-weight:600;}}
+    QPushButton#primary:hover {{background:#1E55CE;}}
+    QPushButton#primary:pressed {{background:#1646AF;}}
+    QPushButton#primary:focus {{border:2px solid #90B5FF;}}
+    QPushButton:disabled, QPushButton#primary:disabled {{color:{muted};background:{hover};}}
+    QLineEdit, QListWidget {{color:{ink};background:{surface};border:1px solid {line};
+                            border-radius:9px;font-size:14px;selection-background-color:#245ED6;}}
+    QLineEdit {{padding:0 10px;}}
+    QListWidget {{outline:none;padding:4px;}}
+    QListWidget::item {{height:34px;border-radius:6px;padding:0 9px;}}
+    QListWidget::item:hover {{background:{hover};}}
+    QListWidget::item:selected {{background:{selection};color:{accent};}}
     """
 
 
@@ -121,112 +207,177 @@ class Panel(QDialog):
         self.folder = Path(mw.pm.profileFolder()).resolve()
         self.key = hashlib.sha256(str(self.folder).encode()).hexdigest()[:16]
         self.repo = Repository(self.folder.parent.parent / "AnkiSync" / self.key)
-        self.setWindowTitle("AnkiSync")
+        self.setWindowTitle(f"AnkiSync — {self.profile}")
         self.setObjectName("AnkiSync")
-        self.setMinimumWidth(666)
-        self.resize(740, 560)
-        self.setStyleSheet(_theme(self.palette().color(QPalette.ColorRole.Window).lightness() < 128))
+        dark = theme_manager.night_mode
+        self.setStyleSheet(_theme(dark))
+        self.icon_color = "#BCC4D1" if dark else "#566175"
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(26, 23, 26, 20)
-        layout.setSpacing(12)
-        logo = QLabel()
-        logo.setPixmap(_emblem())
-        badge = _label(self.profile, "profile")
-        badge.setMaximumWidth(290)
-        badge.setFixedHeight(29)
-        badge.setToolTip(self.profile)
-        _row(layout, logo, _label("AnkiSync", "title"), _label("v" + VERSION, "hint"), None, badge)
-        layout.addSpacing(4)
-        self.local = _button("创建本地备份", self.save_local, "primary")
-        _row(layout, _label("本地备份", "heading"), None, self.local)
-        layout.addWidget(_label("包含学习数据库、媒体文件、插件清单和校验信息。仅备份当前账户。", "hint"))
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.pages = QStackedWidget()
+        layout.addWidget(self.pages)
+        self._home(dark)
+        self._history()
+        self._github()
+        self._buttons()
+        self.setFixedSize(360, 324)
+        self._run(self.repo.history, self._populate)
 
-        self.history = QTreeWidget()
-        self.history.setRootIsDecorated(False)
-        self.history.setUniformRowHeights(True)
-        self.history.setHeaderLabels(["备份时间", "备份内容", "版本"])
-        self.history.setColumnCount(3)
-        self.history.setMinimumHeight(141)
-        header = self.history.header()
-        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        header.setStretchLastSection(False)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setMinimumSectionSize(94)
-        self.history.itemSelectionChanged.connect(self._update_buttons)
-        self.empty = _label("还没有本地版本。点击「创建本地备份」开始。", "hint")
-        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        overlay = QVBoxLayout(self.history.viewport())
-        overlay.addWidget(self.empty)
-        layout.addWidget(self.history, 1)
-        self.export = _button("导出所选版本…", self.export_version)
-        self.open_folder = _button("打开本地存储位置", self.open_storage, "link")
-        _row(layout, self.open_folder, None, self.export)
+    def _page(self, margin, vertical):
+        page = QWidget()
+        self.pages.addWidget(page)
+        layout = QVBoxLayout(page)
+        layout.setSpacing(0)
+        layout.setContentsMargins(margin, vertical, margin, vertical)
+        return page, layout
+
+    def _nav(self, text, icon, callback, tip=""):
+        button = _button(text, callback, "action" if text else "icon", tip)
+        button.setIcon(_icon(icon, self.icon_color))
+        button.setIconSize(QSize(17, 17))
+        if not text:
+            button.setFixedWidth(32)
+        return button
+
+    def _top(self, layout, title, trailing=None):
+        row = QHBoxLayout()
+        row.addWidget(self._nav("", "back", self.go_home, "Back"))
+        row.addWidget(_label(title, "heading"), 1)
+        if trailing:
+            size_policy = trailing.sizePolicy()
+            size_policy.setRetainSizeWhenHidden(True)
+            trailing.setSizePolicy(size_policy)
+            row.addWidget(trailing)
+        else:
+            row.addSpacing(32)
+        layout.addLayout(row)
+
+    def _home(self, dark):
+        self.home, layout = self._page(40, 22)
+        layout.addStretch()
+        mark = _label("")
+        mark.setPixmap(_layers(dark))
+        layout.addWidget(mark)
+        layout.addSpacing(9)
+        layout.addWidget(_label("AnkiSync", "brand"))
         layout.addSpacing(6)
-        _row(layout, _label("GitHub 私有仓库", "heading"), None, _label("SSH  ·  main", "hint"))
+        self.status = _label("Checking backups…")
+        layout.addWidget(self.status)
+        layout.addSpacing(28)
+        self.local = _button("Back Up Locally", lambda: self._save(), "primary")
+        layout.addWidget(self.local)
+        layout.addSpacing(12)
+        links = QHBoxLayout()
+        self.history_link = self._nav("History", "history", self.show_history)
+        self.github_link = self._nav("GitHub", "branch", self.show_github)
+        links.addStretch()
+        links.addWidget(self.history_link)
+        links.addSpacing(22)
+        links.addWidget(self.github_link)
+        links.addStretch()
+        layout.addLayout(links)
+        layout.addStretch()
+
+    def _history(self):
+        self.archive, layout = self._page(25, 22)
+        self.open_folder = self._nav("", "folder", self.open_storage, "Open local storage")
+        self._top(layout, "History", self.open_folder)
+        layout.addSpacing(16)
+        self.history = QListWidget()
+        self.history.setAccessibleName("Local backups")
+        self.history.currentRowChanged.connect(self._buttons)
+        self.history.itemDoubleClicked.connect(lambda _: self.export_version())
+        layout.addWidget(self.history, 1)
+        self.empty = _label("No local backups yet")
+        layout.addWidget(self.empty, 1)
+        layout.addSpacing(16)
+        self.export = _button("Export Backup…", self.export_version, "primary")
+        layout.addWidget(self.export)
+
+    def _github(self):
+        self.cloud, layout = self._page(25, 22)
+        self._top(layout, "GitHub")
+        layout.addStretch()
+        field = _label("Private repository", "field")
+        field.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(field)
+        layout.addSpacing(8)
         self.remote = QLineEdit()
-        self.remote.setPlaceholderText("可选，填写 用户名/仓库名 或粘贴 GitHub 仓库地址")
+        self.remote.setFixedHeight(40)
+        self.remote.setPlaceholderText("owner/repository")
+        self.remote.setToolTip("Paste a GitHub URL or enter owner/repository.")
+        self.remote.setAccessibleName("Private GitHub repository")
         self.remote.setClearButtonEnabled(True)
-        self.remote.setAccessibleName("GitHub 私有仓库")
         config = mw.addonManager.getConfig(__name__) or {}
         self.remote.setText(config.get("repositories", {}).get(self.key, ""))
-        self.remote.textChanged.connect(self._update_buttons)
+        self.remote.textChanged.connect(self._buttons)
         layout.addWidget(self.remote)
-        self.download = _button("下载副本…", self.download_remote)
-        self.push = _button("备份并推送", self.push_backup, "primary")
-        _row(layout, _label("下载和导出只写入新目录，不覆盖当前账户。", "hint"), None, self.download, self.push)
-        layout.addSpacing(3)
-        self.status = _label("", "status")
-        self.status.setWordWrap(True)
-        self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.status.setMinimumWidth(490)
-        self.close_btn = _button("关闭", self.reject)
-        _row(layout, self.status, None, self.close_btn)
-        self._run("正在读取本地版本…", self.repo.history, self._loaded)
+        layout.addSpacing(8)
+        self.notice = _label("Uses SSH and the main branch.")
+        self.notice.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(self.notice)
+        layout.addStretch()
+        self.push = _button("Back Up && Push", self.push_backup, "primary")
+        self.download = _button("Download Copy…", self.download_remote)
+        layout.addWidget(self.push)
+        layout.addSpacing(6)
+        layout.addWidget(self.download)
 
-    def _loaded(self, rows):
-        self._populate(rows)
-        self.status.setText("就绪 · 仅手动推送，不影响 AnkiWeb。")
+    def go_home(self):
+        self.pages.setCurrentWidget(self.home)
+
+    def show_history(self):
+        self.pages.setCurrentWidget(self.archive)
+        if self.history.count():
+            self.history.setFocus()
+
+    def show_github(self):
+        self.pages.setCurrentWidget(self.cloud)
+        self._buttons()
+        self.remote.setFocus()
 
     def _populate(self, rows):
         self.history.clear()
         self.empty.setVisible(not rows)
-        for oid, date, summary in rows:
-            row = QTreeWidgetItem([date.strftime("%Y-%m-%d %H:%M:%S"), summary, oid[:8]])
-            row.setData(0, Qt.ItemDataRole.UserRole, oid)
-            row.setToolTip(0, date.strftime("%Y-%m-%d %H:%M:%S"))
-            row.setToolTip(1, summary)
-            row.setToolTip(2, oid)
-            self.history.addTopLevelItem(row)
+        self.history.setVisible(bool(rows))
+        self.export.setVisible(bool(rows))
+        self.open_folder.setVisible(bool(rows))
+        self.status.setText("Last backup · " + _when(rows[0][1]) if rows else "No local backups yet")
+        for oid, date_time, summary in rows:
+            item = QListWidgetItem(_when(date_time, seconds=True))
+            item.setData(Qt.ItemDataRole.UserRole, oid)
+            item.setToolTip(f"{summary}\n{oid[:8]}")
+            self.history.addItem(item)
         if rows:
-            self.history.setCurrentItem(self.history.topLevelItem(0))
+            self.history.setCurrentRow(0)
 
-    def _update_buttons(self):
-        available = not self.busy
-        self.local.setEnabled(available)
-        self.export.setEnabled(available and bool(self.history.selectedItems()))
-        self.open_folder.setEnabled(available and self.repo.root.is_dir())
-        self.remote.setEnabled(available)
-        self.close_btn.setEnabled(available)
-        self.push.setEnabled(available and bool(self.remote.text().strip()))
-        self.download.setEnabled(self.push.isEnabled())
+    def _buttons(self):
+        self.export.setEnabled(self.history.currentRow() >= 0)
+        active = bool(self.remote.text().strip())
+        self.push.setEnabled(active)
+        self.download.setEnabled(active)
+        self.notice.setText("Uses SSH and the main branch.")
 
-    def _run(self, text, worker, completed, collection=False):
+    def _run(self, worker, completed, button=None, progress="", collection=False):
+        if self.pages.currentWidget() == self.cloud:
+            self.notice.setText("Uses SSH and the main branch.")
         self.busy = True
-        self._update_buttons()
-        self.status.setText(text)
+        self.pages.setEnabled(False)
+        original = button.text() if button else ""
+        if button:
+            button.setText(progress)
 
         def done(future):
             self.busy = False
+            self.pages.setEnabled(True)
+            if button:
+                button.setText(original)
             try:
                 completed(future.result())
             except Exception as exc:
-                self.status.setText("操作未完成，请检查提示后重试。")
+                if not button:
+                    self.status.setText("Could not load history")
                 self._error(str(exc))
-            finally:
-                self._update_buttons()
 
         mw.taskman.run_in_background(worker, on_done=done, uses_collection=collection)
 
@@ -236,6 +387,8 @@ class Panel(QDialog):
         msg.setTextFormat(Qt.TextFormat.PlainText)
         msg.setIcon(QMessageBox.Icon.Warning)
         msg.setText(text)
+        msg.setStandardButtons(QMessageBox.StandardButton.Ok)
+        msg.button(QMessageBox.StandardButton.Ok).setText("OK")
         msg.exec()
 
     def _remember(self, name):
@@ -254,7 +407,7 @@ class Panel(QDialog):
     def _save(self, name=""):
         if (_syncing or mw.media_syncer.is_syncing() or not mw.col or
                 self.profile != mw.pm.name or self.folder != Path(mw.pm.profileFolder()).resolve()):
-            self._error("请等 Anki 同步完成，确认当前账户后重试。")
+            self._error("Wait for Anki to finish syncing and check the active profile.")
             return
         source = Source(Path(mw.pm.collectionPath()), Path(mw.col.media.dir()), self.profile,
                         appVersion, addon_inventory(mw.addonManager.all_addon_meta()))
@@ -267,26 +420,31 @@ class Panel(QDialog):
         def done(result):
             oid, created, rows = result
             self._populate(rows)
-            self.status.setText(("已创建本地备份 " if created else "内容未变化，沿用版本 ") + oid[:8])
+            if not created:
+                self.status.setText("Backup is up to date")
             if name:
                 self._upload(name, oid)
 
-        self._run("正在生成快照并校验数据库和媒体…", worker, done, collection=True)
+        self._run(worker, done, self.push if name else self.local, "Backing up…", collection=True)
 
-    def save_local(self):
-        self._save()
+    def _confirm_push(self, name):
+        box = QMessageBox(self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setWindowTitle("AnkiSync")
+        box.setText(f"Push backups to {name}?")
+        box.setInformativeText(
+            f"This uploads all backups for {self.profile}, including cards, media and reviews. "
+            "Files are stored unencrypted. Use a dedicated private repository.")
+        push = box.addButton("Push", QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() == push
 
     def push_backup(self):
         name = self._repo_name()
-        if not name:
-            return
-        choice = QMessageBox.question(
-            self, "确认推送到 GitHub",
-            f"将「{self.profile}」的四项数据及本地备份历史推送到 {name} 的 main 分支。\n\n"
-            "备份含卡片内容、媒体和复习记录，仓库内的文件未加密。请确认这是你有权使用的专用私有仓库。",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel)
-        if choice == QMessageBox.StandardButton.Yes:
+        if name and self._confirm_push(name):
             self._save(name)
 
     def _upload(self, name, oid):
@@ -296,37 +454,37 @@ class Panel(QDialog):
             try:
                 repo.push(name, oid)
             except Exception as exc:
-                raise BackupError(f"本地版本 {oid[:8]} 已保存。推送未完成。\n{exc}") from exc
+                raise BackupError(f"Saved locally. GitHub push failed.\n{exc}") from exc
 
         def completed(_result):
             self._remember(name)
-            self.status.setText(f"已推送 {oid[:8]} 至 {name} · main")
+            self.notice.setText("Backup pushed to GitHub.")
 
-        self._run("本地备份已保存，正在检查仓库并推送…", upload, completed)
+        self._run(upload, completed, self.push, "Pushing…")
 
     def _destination(self):
-        folder = QFileDialog.getExistingDirectory(self, "选择存放副本的上级目录", str(Path.home()))
+        folder = QFileDialog.getExistingDirectory(self, "Choose a folder for the new copy", str(Path.home()))
         if not folder:
             return None
         folder = Path(folder).resolve()
         for protected in (self.folder.parent, self.repo.root):
             if protected == folder or protected in folder.parents:
-                self._error("请选择 Anki 数据目录和本地历史库之外的位置。")
+                self._error("Choose a folder outside Anki and AnkiSync storage.")
                 return None
         return folder
 
     def _reveal(self, path):
-        self.status.setText("校验通过，副本已保存至 " + str(path))
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            QMessageBox.information(self, "Copy saved", str(path))
 
     def export_version(self):
         item = self.history.currentItem()
         if not item:
             return
-        oid = item.data(0, Qt.ItemDataRole.UserRole)
+        oid = item.data(Qt.ItemDataRole.UserRole)
         parent = self._destination()
         if parent:
-            self._run("正在导出并校验所选版本…", lambda: self.repo.export(oid, parent), self._reveal)
+            self._run(lambda: self.repo.export(oid, parent), self._reveal, self.export, "Exporting…")
 
     def download_remote(self):
         name = self._repo_name()
@@ -334,26 +492,32 @@ class Panel(QDialog):
         if parent:
             def done(path):
                 self._remember(name)
+                self.notice.setText("Copy downloaded and verified.")
                 self._reveal(path)
-            self._run("正在下载并校验远程最新版本…", lambda: self.repo.download(name, parent), done)
+            self._run(lambda: self.repo.download(name, parent), done, self.download, "Downloading…")
 
     def open_storage(self):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.repo.root)))
 
     def reject(self):
-        if not self.busy:
+        if self.busy:
+            return
+        if self.pages.currentWidget() != self.home:
+            self.go_home()
+        else:
             super().reject()
 
     def closeEvent(self, event):
         if self.busy:
             event.ignore()
         else:
+            self.go_home()
             super().closeEvent(event)
 
 
 def show_panel():
     if not mw.col or not mw.pm.name:
-        showWarning("请先打开一个 Anki 账户。")
+        showWarning("Open an Anki profile first.")
         return
     panel = Panel()
     panel.exec()
@@ -361,7 +525,7 @@ def show_panel():
 
 
 def install():
-    action = QAction("AnkiSync · 备份与历史…", mw)
+    action = QAction("AnkiSync…", mw)
     action.triggered.connect(show_panel)
     mw.form.menuTools.addAction(action)
     mw.addonManager.setConfigAction(__name__, show_panel)

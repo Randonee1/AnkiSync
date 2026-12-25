@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 SCHEMA = 1
 DB_NAME = "collection.anki2"
 MEDIA = "collection.media"
@@ -57,7 +57,7 @@ def component(value: str) -> str:
     if (not name or name in (".", "..") or name.endswith((".", " "))
             or name.casefold() in BLOCKED or re.search(r'[\x00-\x1f<>:"/\\|?*]', name)
             or re.match(r"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", name)):
-        raise BackupError(f"不安全或无法跨平台使用的文件名：{name!r}")
+        raise BackupError(f"Rename this file to make it safe across platforms: {name!r}")
     return name
 
 
@@ -85,7 +85,7 @@ def _readonly(path: Path, immutable=False):
 def copy_database(source: Path, destination: Path) -> None:
     """The SQLite backup API incorporates committed WAL changes into one new file."""
     if source.is_symlink() or not source.is_file() or destination.exists():
-        raise BackupError("当前数据库不可用，或目标文件已存在。")
+        raise BackupError("The collection is unavailable or the destination already exists.")
     blocked_at = None
 
     def progress(status, remaining, total):
@@ -94,7 +94,7 @@ def copy_database(source: Path, destination: Path) -> None:
             if blocked_at is None:
                 blocked_at = time.monotonic()
             elif time.monotonic() - blocked_at > 10:
-                raise BackupError("数据库正忙，请等 Anki 完成同步后再备份。")
+                raise BackupError("The collection is busy. Wait for Anki to finish syncing and try again.")
         else:
             blocked_at = None
 
@@ -102,7 +102,7 @@ def copy_database(source: Path, destination: Path) -> None:
         db.backup(copy, pages=256, progress=progress, sleep=0.1)
         # Change only the copy. No sidecar files should be needed on another device.
         if copy.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
-            raise BackupError("无法生成独立的数据库文件。")
+            raise BackupError("Could not create a standalone database.")
 
 
 def inspect_database(path: Path) -> dict:
@@ -115,7 +115,7 @@ def inspect_database(path: Path) -> dict:
         db.create_collation("unicase", unicase)
         db.execute("PRAGMA trusted_schema=OFF")
         if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
-            raise BackupError("SQLite 完整性检查失败。")
+            raise BackupError("The SQLite integrity check failed.")
         counts = {}
         for key, table in (("decks", "decks"), ("notes", "notes"), ("cards", "cards"),
                            ("reviews", "revlog")):
@@ -125,7 +125,7 @@ def inspect_database(path: Path) -> dict:
 
 def _media_files(root: Path) -> dict:
     if root.is_symlink() or not root.is_dir():
-        raise BackupError("未找到有效的 collection.media 目录，已停止备份。")
+        raise BackupError("The collection.media folder is missing or invalid.")
     inventory = {}
     seen = set()
 
@@ -135,7 +135,7 @@ def _media_files(root: Path) -> dict:
                 continue
             name = prefix + component(file.name)
             if name.casefold() in seen:
-                raise BackupError(f"媒体文件名在其他平台可能冲突：{name}")
+                raise BackupError(f"These media names may conflict on other platforms: {name}")
             seen.add(name.casefold())
             info = file.lstat()
             if stat.S_ISDIR(info.st_mode):
@@ -143,7 +143,7 @@ def _media_files(root: Path) -> dict:
             elif stat.S_ISREG(info.st_mode):
                 inventory[name] = (file, info.st_size, info.st_mtime_ns, info.st_ino)
             else:
-                raise BackupError(f"媒体目录内含链接或特殊文件，未复制：{name}")
+                raise BackupError(f"Remove this link or special file from the media folder: {name}")
 
     visit(root, "")
     return inventory
@@ -152,7 +152,7 @@ def _media_files(root: Path) -> dict:
 def build(source: Source, root: Path) -> dict:
     """Build a clean snapshot in a private, empty staging directory."""
     if any(root.iterdir()):
-        raise BackupError("临时工作区必须为空。")
+        raise BackupError("The staging folder must be empty.")
     profile = profile_folder(source.profile)
     db = root / profile / DB_NAME
     media = root / profile / MEDIA
@@ -166,12 +166,12 @@ def build(source: Source, root: Path) -> dict:
         target = media / name
         target.parent.mkdir(parents=True, exist_ok=True)
         if src.is_symlink():
-            raise BackupError("媒体文件发生变化，请重试。")
+            raise BackupError("A media file changed. Please try again.")
         shutil.copyfile(src, target)
         hashes[name] = digest(target)
         total += size
     if _media_files(source.media) != files:
-        raise BackupError("备份期间媒体发生变化，请等编辑或同步完成后重试。")
+        raise BackupError("Media changed during backup. Finish editing or syncing and try again.")
     installed = root / ADDONS
     installed.parent.mkdir()
     installed.write_bytes(_json(source.addons))
@@ -193,41 +193,41 @@ def verify(root: Path) -> dict:
     try:
         data = json.loads((root / MANIFEST).read_bytes())
         if data["schema_version"] != SCHEMA:
-            raise BackupError("不支持此备份格式，请检查 AnkiSync 版本。")
+            raise BackupError("Unsupported backup format. Check your AnkiSync version.")
         profile = root / profile_folder(data["profile"])
         db = profile / DB_NAME
         media = profile / MEDIA
         installed = root / ADDONS
         if any(p.is_symlink() for p in (root / "profiles", profile, db, root / "addons",
                                         installed, root / MANIFEST, media)):
-            raise BackupError("备份包含符号链接。")
+            raise BackupError("This backup contains symbolic links.")
         if digest(db) != data["database_sha256"] or digest(installed) != data["addons_sha256"]:
-            raise BackupError("数据库或插件清单校验失败。")
+            raise BackupError("The collection or add-on list failed verification.")
         # Git cannot store an empty directory.
         files = _media_files(media) if media.exists() else {}
         if {k: digest(v[0]) for k, v in files.items()} != data["media_sha256"]:
-            raise BackupError("媒体文件缺失、被修改或出现额外文件。")
+            raise BackupError("The media folder has missing, modified, or unexpected files.")
         counts = inspect_database(db)
         counts.update(media_files=len(files), media_bytes=sum(v[1] for v in files.values()),
                       addons=len(json.loads(installed.read_bytes())), database_bytes=db.stat().st_size)
         if counts != data["statistics"]:
-            raise BackupError("备份清单中的数据统计不一致。")
+            raise BackupError("The counts do not match the backup manifest.")
         return data
     except (OSError, KeyError, TypeError, ValueError, sqlite3.DatabaseError) as exc:
-        raise BackupError(f"备份不完整或格式不正确：{exc}") from exc
+        raise BackupError(f"Invalid or incomplete backup. {exc}") from exc
 
 
 def dev_copy(root: Path, target: Path, manifest: dict) -> None:
     """Populate a fresh, writable development folder from a verified checkout."""
     profile = root / profile_folder(manifest["profile"])
     if target.resolve().is_relative_to(root.resolve()):
-        raise BackupError("开发副本应放在备份目录之外。")
+        raise BackupError("Choose a development folder outside the backup.")
     target.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
         database = target / DB_NAME
         shutil.copyfile(profile / DB_NAME, database)
         if digest(database) != manifest["database_sha256"]:
-            raise BackupError("复制时数据库发生了变化。")
+            raise BackupError("The database changed during the copy.")
         media = target / MEDIA
         media.mkdir()
         for name, expected in manifest["media_sha256"].items():
@@ -235,7 +235,7 @@ def dev_copy(root: Path, target: Path, manifest: dict) -> None:
             path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(profile / MEDIA / name, path)
             if digest(path) != expected:
-                raise BackupError("复制时媒体文件发生了变化。")
+                raise BackupError("Media changed during the copy.")
     except BaseException:
         shutil.rmtree(target, ignore_errors=True)
         raise

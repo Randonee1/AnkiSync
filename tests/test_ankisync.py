@@ -27,7 +27,7 @@ class Case(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix="AnkiSync qa ")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
-        self.profile = "测试 #1"
+        self.profile = "Study ★ #1"
         self.folder = self.root / "live account" / self.profile
         self.media = self.folder / MEDIA
         self.media.mkdir(parents=True)
@@ -51,7 +51,7 @@ class Case(unittest.TestCase):
         (self.folder / "deleted.txt").write_bytes(b"private")
         (self.folder / "prefs21.db").write_bytes(b"secret")
         (self.folder / "collection.media.db2").write_bytes(b"local index")
-        (self.media / "图像 file.png").write_bytes(b"bin\r\n\x00data")
+        (self.media / "Image λ.png").write_bytes(b"bin\r\n\x00data")
         (self.media / "_anki_base.css").write_bytes(b"hello\r\nworld")
         (self.media / ".DS_Store").write_bytes(b"metadata")
         fixture = SimpleNamespace(dir_name="42", human_name=lambda: "Addon 42",
@@ -81,7 +81,7 @@ class Case(unittest.TestCase):
         self.assertEqual(verify(export), manifest)
         expected = {Path(ADDONS), Path(MANIFEST), self.profile_path / DB_NAME,
                     self.profile_path / MEDIA / "_anki_base.css",
-                    self.profile_path / MEDIA / "图像 file.png"}
+                    self.profile_path / MEDIA / "Image λ.png"}
         self.assertEqual({p.relative_to(export) for p in export.rglob("*") if p.is_file()}, expected)
         inventory = (export / ADDONS).read_text("utf8")
         self.assertNotIn("SECRET", inventory)
@@ -94,7 +94,7 @@ class Case(unittest.TestCase):
         duplicate = self.store.save(self.source)
         self.assertFalse(duplicate[-1])
         self.assertEqual(first[:2], duplicate[:2])
-        (self.media / "图像 file.png").unlink()
+        (self.media / "Image λ.png").unlink()
         self.conn.execute("insert into notes values ('new')")
         self.conn.commit()
         latest = self.store.save(self.source)
@@ -105,7 +105,7 @@ class Case(unittest.TestCase):
         self.assertNotEqual(before, after)
         self.assertEqual(verify(before)["statistics"]["notes"], 1)
         self.assertEqual(verify(after)["statistics"]["notes"], 2)
-        self.assertFalse((after / self.profile_path / MEDIA / "图像 file.png").exists())
+        self.assertFalse((after / self.profile_path / MEDIA / "Image λ.png").exists())
         self.assertEqual((before / self.profile_path / MEDIA / "_anki_base.css").read_bytes(), b"hello\r\nworld")
 
     def test_failed_media_does_not_replace_previous_backup(self):
@@ -167,7 +167,28 @@ class Case(unittest.TestCase):
             second._send(str(self.remote), newer)
         self.assertEqual(_git(self.remote, "rev-parse", "main"), oid)
         with self.assertRaises(BackupError):
-            second.save(replace(self.source, profile="另一个账户"))
+            second.save(replace(self.source, profile="Other profile"))
+
+    def test_legacy_history_uses_english_without_rewriting_commits(self):
+        oid, _, _ = self.store.save(self.source)
+        self.assertEqual(self.store.history()[0][2], "1 card · 1 review · 2 media files · 1 add-on")
+        old_title = "1,025 cards · 0 reviews · 1 file · 2 extensions"
+        tree = _git(self.store.git, "rev-parse", oid + "^{tree}")
+        legacy = _git(self.store.git, "commit-tree", tree, "-p", oid, "-m", old_title)
+        _git(self.store.git, "update-ref", "refs/heads/main", legacy, oid)
+        entry = self.store.history()[0]
+        self.assertEqual(entry[0], legacy)
+        self.assertEqual(entry[2], "1,025 cards · 0 reviews · 1 media file · 2 add-ons")
+        self.assertEqual(_git(self.store.git, "log", "-1", "--format=%s"), old_title)
+
+    def test_checker_english_help_and_error(self):
+        checker = build_checker(self.root / "checker.pyz")
+        cmd = [sys.executable, "-I", str(checker)]
+        help_text = subprocess.check_output(cmd + ["--help"], text=True)
+        self.assertIn("Verify an AnkiSync backup", help_text)
+        error = subprocess.run(cmd + [str(self.root / "missing")], capture_output=True, text=True)
+        self.assertEqual(error.returncode, 1)
+        self.assertIn("Invalid or incomplete backup", error.stderr)
 
     def test_tamper_detection(self):
         oid = self.store.save(self.source)[0]
@@ -247,5 +268,5 @@ class Case(unittest.TestCase):
         result = subprocess.run(cmd, cwd=self.root, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(digest(dev / DB_NAME), info["database_sha256"])
-        self.assertEqual((dev / MEDIA / "图像 file.png").read_bytes(), b"bin\r\n\x00data")
+        self.assertEqual((dev / MEDIA / "Image λ.png").read_bytes(), b"bin\r\n\x00data")
         self.assertNotEqual(subprocess.run(cmd, cwd=self.root, capture_output=True).returncode, 0)
