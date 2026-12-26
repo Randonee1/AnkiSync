@@ -15,8 +15,9 @@ from aqt.qt import (
 from aqt.theme import theme_manager
 
 from .changes import Change, compare, current_version, restore
+from .service import check_ready
 from .snapshot import BackupError
-from .ui import _button, _check_ready, _label, _when
+from .ui import _button, _label, _when
 
 
 class _Picker(QComboBox):
@@ -284,7 +285,7 @@ class ChangesDialog(QDialog):
 
         def worker(col):
             if after is None:
-                _check_ready(active)
+                check_ready(active)
             return compare(repo, profile, before, after, collection=active, database=database)
 
         def failed(exc):
@@ -350,7 +351,7 @@ class ChangesDialog(QDialog):
             return
 
         def read(col):
-            _check_ready(active)
+            check_ready(active)
             current = current_version(col, target)
             decks = []
             if current is None:
@@ -376,7 +377,7 @@ class ChangesDialog(QDialog):
 
             def write(col):
                 return restore(repo, source, col, target, current, deck_id=deck_id,
-                               check_ready=lambda: _check_ready(active))
+                               check_ready=lambda: check_ready(active))
 
             def done(_changes):
                 self._working(False)

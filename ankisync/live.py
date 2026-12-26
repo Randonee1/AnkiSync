@@ -1,8 +1,9 @@
-"""Cooperative snapshots for collections held exclusively by Anki Desktop."""
+"""Local requests and cooperative snapshots for collections held open by Anki Desktop."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -11,10 +12,14 @@ import stat
 import subprocess
 import tempfile
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .snapshot import DB_NAME, BackupError, DatabaseBusy, _sqlite_backup
+
+# Every request is one of these fixed words. It carries no paths, options or commands.
+ACTIONS = ("status", "sync", "backup", "push")
+_REQUEST = re.compile(r"(request|" + "|".join(ACTIONS) + r")-[a-z0-9_]{8,64}")
 
 # Reading through Anki's DBProxy must use SELECT. Other SQL, even VACUUM INTO,
 # invalidates the user's undo stack. Compare the staged view with the live one.
@@ -117,46 +122,82 @@ def copy_live(collection, source: Path, destination: Path, *, timeout=10.0) -> N
             return
 
 
-def request_copy(source: Path, destination: Path) -> bool:
-    """Ask the local add-on for a snapshot when called from another process."""
-    if source.name != DB_NAME:
-        return False
-    root = storage_path(source.parent)
+def open_session(folder: Path):
+    """The newest private folder watched by the add-on, or None if the profile is closed."""
+    root = storage_path(folder)
     sessions = [p for p in root.glob("live-*") if p.is_dir() and not p.is_symlink()]
-    if not sessions:
-        return False
-    session = max(sessions, key=lambda p: p.stat().st_mtime_ns)
-    # An empty, private directory is the entire request. No user-supplied
-    # commands, paths, network access or Git operations are accepted by Anki.
-    with tempfile.TemporaryDirectory(prefix="request-", dir=session) as temp:
+    return max(sessions, key=lambda p: p.stat().st_mtime_ns, default=None)
+
+
+@contextmanager
+def _ask(session: Path, kind: str, timeout: float):
+    """Yield the add-on's finished reply folder, or None if nothing answers."""
+    # An empty, private directory is the entire request. Its name selects one
+    # fixed action. Anki accepts no user-supplied commands, paths or network access.
+    with tempfile.TemporaryDirectory(prefix=kind + "-", dir=session) as temp:
         reply = Path(temp) / "reply"
         start = time.monotonic()
-        while True:
-            if (reply / "ready").is_file():
-                result = reply / DB_NAME
-                if reply.is_symlink() or result.is_symlink() or not result.is_file():
-                    raise BackupError("Anki returned an invalid snapshot.")
-                with result.open("rb") as src, destination.open("xb") as dst:
-                    shutil.copyfileobj(src, dst)
-                return True
-            if (reply / "failed").exists():
-                raise BackupError("Anki could not create a snapshot. Check the active profile and sync status.")
+        while not ((reply / "ready").is_file() or (reply / "failed").exists()):
             if not session.is_dir():
-                raise BackupError("The Anki profile closed during backup.")
+                raise BackupError("The Anki profile closed before the request finished.")
             elapsed = time.monotonic() - start
             if elapsed > 5 and not reply.exists():
                 # A previous Anki process may have exited without cleaning up.
-                return False
-            if elapsed > 180:
+                yield None
+                return
+            if elapsed > timeout:
                 raise BackupError("Timed out waiting for the AnkiSync add-on.")
             time.sleep(0.1)
+        yield reply
+
+
+def request_copy(source: Path, destination: Path) -> bool:
+    """Ask the local add-on for a snapshot when called from another process."""
+    session = open_session(source.parent) if source.name == DB_NAME else None
+    if not session:
+        return False
+    with _ask(session, "request", 180) as reply:
+        if reply is None:
+            return False
+        if (reply / "failed").exists():
+            raise BackupError("Anki could not create a snapshot. Check the active profile and sync status.")
+        result = reply / DB_NAME
+        if reply.is_symlink() or result.is_symlink() or not result.is_file():
+            raise BackupError("Anki returned an invalid snapshot.")
+        with result.open("rb") as src, destination.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+        return True
+
+
+def request_action(folder: Path, action: str, timeout=1800.0) -> str:
+    """Run one action inside the open profile and return its message."""
+    if action not in ACTIONS:
+        raise ValueError(action)
+    session = open_session(folder)
+    if not session:
+        raise BackupError("Open this profile in Anki first.")
+    with _ask(session, action, timeout) as reply:
+        if reply is None:
+            raise BackupError("No answer from Anki. Open this profile with the latest AnkiSync add-on.")
+        message = json.loads((reply / "message.json").read_text(encoding="utf-8"))
+        if (reply / "failed").exists():
+            raise BackupError(message)
+        return message
+
+
+def answer(reply: Path, message: str, ok=True) -> None:
+    """Write the message first. The status file marks a complete reply."""
+    try:
+        (reply / "message.json").write_text(json.dumps(message), encoding="utf-8")
+        (reply / ("ready" if ok else "failed")).touch(exist_ok=False)
+    except FileNotFoundError:
+        pass  # Request cancelled or profile closed.
 
 
 def pending_requests(session: Path):
     """Claim each request once, inside the add-on's private session directory."""
-    for request in session.glob("request-*"):
-        if (not re.fullmatch(r"request-[a-z0-9_]{8,64}", request.name)
-                or request.is_symlink() or not request.is_dir()):
+    for request in session.glob("*-*"):
+        if not _REQUEST.fullmatch(request.name) or request.is_symlink() or not request.is_dir():
             continue
         reply = request / "reply"
         try:
@@ -164,3 +205,7 @@ def pending_requests(session: Path):
         except (FileExistsError, FileNotFoundError):
             continue
         yield reply
+
+
+def requested_action(reply: Path) -> str:
+    return reply.parent.name.partition("-")[0]

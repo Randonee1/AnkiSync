@@ -7,12 +7,13 @@ from ankisync.snapshot import VERSION
 
 ROOT = Path(__file__).resolve().parent
 FILES = ("__init__.py", "manifest.json", "config.json", "snapshot.py", "live.py",
-         "repository.py", "changes.py", "compare_ui.py", "ui.py")
+         "repository.py", "changes.py", "compare_ui.py", "service.py", "ui.py")
 
 
-def _archive(output, files):
+def _archive(output, files, start=b""):
     output.parent.mkdir(exist_ok=True, parents=True)
-    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    output.write_bytes(start)
+    with zipfile.ZipFile(output, "a", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, data in files.items():
             if name.endswith(".py"):
                 compile(data, name, "exec")
@@ -39,6 +40,20 @@ def build_checker(output):
     })
 
 
+def build_command(output):
+    """One executable file for a folder on PATH. Requires only Python 3.9+ and Git."""
+    src = ROOT / "ankisync"
+    modules = ("snapshot.py", "live.py", "repository.py", "command.py")
+    _archive(output, {
+        "__main__.py": b"import sys\nfrom ankisync.command import main\nsys.exit(main())\n",
+        "ankisync/__init__.py": b"",
+        **{"ankisync/" + name: (src / name).read_bytes() for name in modules},
+    }, start=b"#!/usr/bin/env python3\n")
+    output.chmod(0o755)
+    return output
+
+
 if __name__ == "__main__":
     print(build_package(ROOT / "dist" / f"AnkiSync-{VERSION}.ankiaddon"))
     print(build_checker(ROOT / "dist" / "ankisync-check.pyz"))
+    print(build_command(ROOT / "dist" / "ankisync"))

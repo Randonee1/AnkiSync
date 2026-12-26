@@ -1,10 +1,10 @@
 # AnkiSync
 
-Back up your Anki collection locally, compare versions and restore individual notes. Push a copy to a private GitHub repository when you choose.
+Sync your Anki collection with AnkiWeb, back it up locally, compare versions and restore individual notes. Push a copy to a private GitHub repository when you choose. Do it from a window in Anki or from the command line.
 
-[Download AnkiSync v0.3.0](https://github.com/Randonee1/AnkiSync/releases/download/v0.3.0/AnkiSync-0.3.0.ankiaddon) · [Release notes](https://github.com/Randonee1/AnkiSync/releases/latest) · [Backup checker](https://github.com/Randonee1/AnkiSync/releases/download/v0.3.0/ankisync-check.pyz)
+[Download AnkiSync v0.4.0](https://github.com/Randonee1/AnkiSync/releases/download/v0.4.0/AnkiSync-0.4.0.ankiaddon) · [Release notes](https://github.com/Randonee1/AnkiSync/releases/latest) · [Command](https://github.com/Randonee1/AnkiSync/releases/download/v0.4.0/ankisync) · [Backup checker](https://github.com/Randonee1/AnkiSync/releases/download/v0.4.0/ankisync-check.pyz)
 
-**New in 0.3.0** — [Compare backups and restore a single note](#compare-backups-and-restore-a-note) from History.
+**New in 0.4.0** — [Sync with AnkiWeb](#sync-with-ankiweb) from the AnkiSync window, and run every step [from the command line](#use-the-command-line).
 
 ## Quick start
 
@@ -13,9 +13,43 @@ Back up your Anki collection locally, compare versions and restore individual no
 3. Open your profile, let AnkiWeb finish syncing, then choose **Tools → AnkiSync**.
 4. Select **Back Up Locally**. Leave Anki open. You can make your first backup without a GitHub account.
 
-AnkiSync keeps your AnkiWeb settings unchanged. It saves the collection database, including review history, along with media, an add-on list and a verification manifest. It skips duplicate snapshots.
+AnkiSync uses Anki's own AnkiWeb login and keeps your sync settings unchanged. A backup saves the collection database, including review history, along with media, an add-on list and a verification manifest. It skips duplicate snapshots.
 
-**Upgrading from 0.1.x or 0.2.x** — Install the new add-on and restart Anki once. Your existing history and repository settings carry over. The snapshot format is unchanged.
+**Upgrading from an earlier version** — Install the new add-on and restart Anki once. Your existing history and repository settings carry over. The snapshot format is unchanged.
+
+## Sync with AnkiWeb
+
+| To | Use |
+| --- | --- |
+| Keep computers and phones up to date, including reviews, media and card styles | **Sync with AnkiWeb** |
+| Keep older versions you can go back to | **Back Up Locally** and **Back Up & Push** |
+
+**Sync with AnkiWeb** does the same as the Sync button in Anki. It merges changes from both sides, then waits for media to finish. Log in once with Anki's Sync button first.
+
+Sometimes AnkiWeb and your computer cannot be merged and one copy has to replace the other. AnkiSync never makes that choice. It stops without changing anything. Back up first, then click **Sync** in Anki's main window and choose which copy to keep.
+
+GitHub backups are not a sync method. Reviews from two computers cannot be merged there.
+
+## Use the command line
+
+Download the [ankisync command](https://github.com/Randonee1/AnkiSync/releases/download/v0.4.0/ankisync) to a folder on your `PATH`. It needs Python 3.9+ and Git.
+
+```sh
+install -m 755 ankisync ~/.local/bin/ankisync
+ankisync
+```
+
+| Command | Result |
+| --- | --- |
+| `ankisync` or `ankisync status` | Shows whether Anki is open, what is waiting to sync and the last backup |
+| `ankisync sync` | Syncs cards and media with AnkiWeb, then waits until both finish |
+| `ankisync backup` | Saves a local backup |
+| `ankisync push` | Saves a local backup and pushes it to GitHub |
+| `ankisync sync push` | Runs both in order and stops at the first failure |
+
+Keep the profile open in Anki. Only `status` works while it is closed. If Anki is already syncing, the command waits for its turn. It exits with 0 on success and 1 on failure, so you can use it in scripts. With several profiles, the open one is used. Choose another with `--profile`.
+
+`push` only uses the repository you last used in the AnkiSync window. Choose **Back Up & Push** there once before using the command.
 
 ## Find a backup
 
@@ -37,7 +71,7 @@ Existing cards keep their scheduling and review history. Anki can generate new c
 
 ## Use GitHub
 
-**Use a dedicated private repository for each profile.** This public project distributes the software. Never upload personal collections here.
+**Use a dedicated private repository for each profile on each computer.** This public project distributes the software. Never upload personal collections here.
 
 1. Create an empty private repository with no initial files. Make sure GitHub SSH access works with `ssh -T git@github.com`.
 2. In **AnkiSync → GitHub**, enter `owner/repository` or paste a GitHub URL.
@@ -45,7 +79,7 @@ Existing cards keep their scheduling and review history. Anki can generate new c
 
 Each push includes the full local backup history. SSH protects data in transit. Anyone with read access to the repository can read the stored files, including older versions. AnkiSync checks for public access before pushing. A failed push leaves your local backup intact.
 
-**Download Copy** retrieves the latest version from `main`. Both downloads and exports create a new, verified folder and leave your active collection untouched. If the remote branch has independent changes, AnkiSync stops the push. Download a copy and compare the versions before proceeding.
+**Download Copy** retrieves the latest version from `main`. Both downloads and exports create a new, verified folder and leave your active collection untouched. If the remote branch has independent changes, AnkiSync stops the push. Download a copy and compare the versions before proceeding. Each computer keeps its own backup history, so use a separate repository for each computer.
 
 <details>
 <summary>Backup contents and privacy</summary>
@@ -64,7 +98,7 @@ Backups exclude account preferences, add-on code and configuration, add-on user 
 <details>
 <summary>Verify a backup or create a development copy on Linux</summary>
 
-With Python 3.9+ and the standard SQLite module, run the [backup checker](https://github.com/Randonee1/AnkiSync/releases/download/v0.3.0/ankisync-check.pyz) against an exported folder or a fresh clone. Replace OWNER and the example repository name with your private repository.
+With Python 3.9+ and the standard SQLite module, run the [backup checker](https://github.com/Randonee1/AnkiSync/releases/download/v0.4.0/ankisync-check.pyz) against an exported folder or a fresh clone. Replace OWNER and the example repository name with your private repository.
 
 ```sh
 umask 077
@@ -81,7 +115,7 @@ The checker verifies the snapshot before copying the database and media into a n
 
 Anki Desktop can hold an exclusive SQLite lock for the entire session. Use AnkiSync 0.2.0 or later in both the add-on and the script. The existing Python entry point, `Repository.save(source)`, detects the matching open profile. Run the script as the same OS user on the computer running Anki. A direct SQLite connection from another process can still report a lock.
 
-While the profile is open, the add-on watches a private temporary folder in the profile's AnkiSync storage. A request asks for one snapshot of the current database. The add-on accepts no destination paths or commands, opens no network port, and never pushes in response to a request.
+While the profile is open, the add-on watches a private temporary folder in the profile's AnkiSync storage. A request asks for one snapshot of the current database, or for one of the four fixed `ankisync` actions. The add-on accepts no paths, options or other commands and opens no network port. A push request can only use the repository remembered from the AnkiSync window, with the same check for public access.
 
 AnkiSync uses Anki's collection task queue and a short transaction to stage the database and its write-ahead log together. SQLite reads committed changes from that private copy. AnkiSync compares it with the open collection and verifies the snapshot before updating Git. Transient locks are retried for up to 10 seconds. If AnkiWeb or media sync is active, let it finish and retry. Failed captures leave the previous backup intact.
 

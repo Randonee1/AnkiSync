@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import tempfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from aqt import appVersion, gui_hooks, mw
+from aqt import mw
 from aqt.qt import (
-    QAction, QColor, QDesktopServices, QDialog, QFileDialog, QFileSystemWatcher, QHBoxLayout,
+    QAction, QColor, QDesktopServices, QDialog, QFileDialog, QHBoxLayout,
     QIcon, QLabel, QLineEdit, QLinearGradient, QListWidget, QListWidgetItem,
     QMessageBox, QPainter, QPainterPath, QPen, QPixmap, QPushButton,
     QRectF, QSize, QStackedWidget, Qt, QUrl, QVBoxLayout, QWidget,
@@ -16,90 +15,13 @@ from aqt.qt import (
 from aqt.theme import theme_manager
 from aqt.utils import showWarning, tooltip
 
-from .live import copy_live, pending_requests, storage_path
+from . import service
+from .live import storage_path
 from .repository import Repository, github_repo
-from .snapshot import DB_NAME, BackupError, Source, addon_inventory
+from .snapshot import BackupError
 
-_syncing = False
-_session = None
-_watcher = None
 CENTER = Qt.AlignmentFlag.AlignCenter
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
-
-
-def _sync_start():
-    global _syncing
-    _syncing = True
-
-
-def _sync_finish():
-    global _syncing
-    _syncing = False
-
-
-def _check_ready(col):
-    if not col or mw.col is not col or _syncing or mw.media_syncer.is_syncing():
-        raise BackupError("Wait for Anki to finish syncing and check the active profile.")
-
-
-def _stop_session():
-    global _session, _watcher
-    if _watcher:
-        _watcher.deleteLater()
-        _watcher = None
-    if _session:
-        _session.cleanup()
-        _session = None
-
-
-def _start_session():
-    """Serve local snapshot requests only while this profile is open."""
-    global _session, _watcher
-    _stop_session()
-    root = storage_path(Path(mw.pm.profileFolder()))
-    try:
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _session = tempfile.TemporaryDirectory(prefix="live-", dir=root)
-        _watcher = QFileSystemWatcher(mw)
-        _watcher.directoryChanged.connect(_serve_requests)
-        if not _watcher.addPath(_session.name):
-            _stop_session()
-        else:
-            _serve_requests()
-    except OSError:
-        # A read-only backup directory must not prevent Anki from opening.
-        _stop_session()
-
-
-def _serve_requests(*_args):
-    if not _session:
-        return
-    for reply in pending_requests(Path(_session.name)):
-        _serve_one(reply)
-
-
-def _serve_one(reply):
-    def finish(status):
-        try:
-            (reply / status).touch(exist_ok=False)
-        except FileNotFoundError:
-            pass  # Request cancelled or profile closed.
-
-    col = mw.col
-    if not col or _syncing or mw.media_syncer.is_syncing():
-        finish("failed")
-        return
-    source = Path(mw.pm.collectionPath())
-
-    def worker():
-        if _syncing or not reply.is_dir():
-            raise BackupError("The collection is unavailable.")
-        copy_live(col, source, reply / DB_NAME)
-
-    def done(future):
-        finish("failed" if future.exception() else "ready")
-
-    mw.taskman.run_in_background(worker, on_done=done, uses_collection=True)
 
 
 def _when(moment, seconds=False):
@@ -227,7 +149,7 @@ def _button(text, callback, role="action", tooltip=""):
     button.setObjectName(role)
     button.setAutoDefault(False)
     button.setCursor(Qt.CursorShape.PointingHandCursor)
-    button.setFixedHeight(42 if role == "primary" else 32)
+    button.setFixedHeight(42 if role in ("primary", "secondary") else 32)
     button.clicked.connect(callback)
     if tooltip:
         button.setToolTip(tooltip)
@@ -256,7 +178,9 @@ def _theme(dark):
     QPushButton#primary:hover {{background:#1E55CE;}}
     QPushButton#primary:pressed {{background:#1646AF;}}
     QPushButton#primary:focus {{border:2px solid #90B5FF;}}
-    QPushButton:disabled, QPushButton#primary:disabled {{color:{muted};background:{hover};}}
+    QPushButton#secondary {{color:{ink};border:1px solid {line};border-radius:11px;}}
+    QPushButton#secondary:focus {{border:1px solid {accent};}}
+    QPushButton:disabled, QPushButton#primary:disabled, QPushButton#secondary:disabled {{color:{muted};background:{hover};}}
     QLineEdit, QListView#notes, QListWidget, QTextBrowser {{color:{ink};background:{surface};border:1px solid {line};
                             border-radius:9px;font-size:14px;selection-background-color:#245ED6;}}
     QLineEdit {{padding:0 10px;}}
@@ -296,7 +220,7 @@ class Panel(QDialog):
         self._history()
         self._github()
         self._buttons()
-        self.setFixedSize(360, 324)
+        self.setFixedSize(360, 384)
         self._run(self.repo.history, self._populate)
 
     def _page(self, margin, vertical):
@@ -337,10 +261,16 @@ class Panel(QDialog):
         layout.addSpacing(9)
         layout.addWidget(_label("AnkiSync", "brand"))
         layout.addSpacing(6)
+        self.synced = _label(self._synced())
+        layout.addWidget(self.synced)
+        layout.addSpacing(3)
         self.status = _label("Checking backups…")
         layout.addWidget(self.status)
-        layout.addSpacing(28)
-        self.local = _button("Back Up Locally", lambda: self._save(), "primary")
+        layout.addSpacing(24)
+        self.sync = _button("Sync with AnkiWeb", self.sync_now, "primary")
+        layout.addWidget(self.sync)
+        layout.addSpacing(8)
+        self.local = _button("Back Up Locally", lambda: self._save(), "secondary")
         layout.addWidget(self.local)
         layout.addSpacing(12)
         links = QHBoxLayout()
@@ -389,8 +319,7 @@ class Panel(QDialog):
         self.remote.setToolTip("Paste a GitHub URL or enter owner/repository.")
         self.remote.setAccessibleName("Private GitHub repository")
         self.remote.setClearButtonEnabled(True)
-        config = mw.addonManager.getConfig(__name__) or {}
-        self.remote.setText(config.get("repositories", {}).get(self.key, ""))
+        self.remote.setText(service.repository_name(self.key))
         self.remote.textChanged.connect(self._buttons)
         layout.addWidget(self.remote)
         layout.addSpacing(8)
@@ -442,20 +371,29 @@ class Panel(QDialog):
         self.download.setEnabled(active)
         self.notice.setText("Uses SSH and the main branch.")
 
-    def _run(self, worker, completed, button=None, progress="", collection=False):
-        if self.pages.currentWidget() == self.cloud:
-            self.notice.setText("Uses SSH and the main branch.")
+    def _begin(self, button, progress):
+        """Lock the window during one operation. Call the result to unlock it."""
         self.busy = True
         self.pages.setEnabled(False)
         original = button.text() if button else ""
         if button:
             button.setText(progress)
 
-        def done(future):
+        def end():
             self.busy = False
             self.pages.setEnabled(True)
             if button:
                 button.setText(original)
+
+        return end
+
+    def _run(self, worker, completed, button=None, progress="", collection=False):
+        if self.pages.currentWidget() == self.cloud:
+            self.notice.setText("Uses SSH and the main branch.")
+        end = self._begin(button, progress)
+
+        def done(future):
+            end()
             try:
                 completed(future.result())
             except Exception as exc:
@@ -488,16 +426,33 @@ class Panel(QDialog):
             self._error(str(exc))
             return None
 
+    def _synced(self):
+        moment = service.last_sync(mw.col)
+        return "Last sync · " + _when(datetime.fromtimestamp(moment / 1000)) if moment else "Not synced yet"
+
+    def sync_now(self):
+        end = self._begin(self.sync, "Syncing…")
+
+        def finished(message, ok):
+            end()
+            self.synced.setText(self._synced())
+            if not ok:
+                self._error(message)
+
+        try:
+            service.sync(finished)
+        except Exception as exc:
+            finished(str(exc), False)
+
     def active_collection(self):
-        _check_ready(mw.col)
+        service.check_ready(mw.col)
         if self.profile != mw.pm.name or self.folder != Path(mw.pm.profileFolder()).resolve():
             raise BackupError("The active profile changed. Reopen AnkiSync and try again.")
         return mw.col, Path(mw.pm.collectionPath())
 
     def backup_source(self):
-        col, database = self.active_collection()
-        return col, Source(database, Path(col.media.dir()), self.profile,
-                           appVersion, addon_inventory(mw.addonManager.all_addon_meta()))
+        col, _ = self.active_collection()
+        return col, service.current_source()
 
     def _save(self, name=""):
         try:
@@ -508,7 +463,7 @@ class Panel(QDialog):
         repo = self.repo
 
         def worker():
-            _check_ready(col)
+            service.check_ready(col)
             oid, _, created = repo.save(source, collection=col)
             return oid, created, repo.history()
 
@@ -638,7 +593,4 @@ def install():
     action.triggered.connect(show_panel)
     mw.form.menuTools.addAction(action)
     mw.addonManager.setConfigAction(__name__, show_panel)
-    gui_hooks.sync_will_start.append(_sync_start)
-    gui_hooks.sync_did_finish.append(_sync_finish)
-    gui_hooks.profile_did_open.append(_start_session)
-    gui_hooks.profile_will_close.append(_stop_session)
+    service.install()
