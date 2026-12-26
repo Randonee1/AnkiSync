@@ -43,7 +43,7 @@ def build_checker(output):
 def build_command(output):
     """One executable file for a folder on PATH. Requires only Python 3.9+ and Git."""
     src = ROOT / "ankisync"
-    modules = ("snapshot.py", "live.py", "repository.py", "command.py")
+    modules = ("snapshot.py", "live.py", "repository.py", "headless.py", "command.py")
     _archive(output, {
         "__main__.py": b"import sys\nfrom ankisync.command import main\nsys.exit(main())\n",
         "ankisync/__init__.py": b"",

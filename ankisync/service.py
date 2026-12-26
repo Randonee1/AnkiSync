@@ -11,7 +11,7 @@ from aqt.qt import QFileSystemWatcher, QTimer
 from aqt.utils import tr
 
 from .live import answer, copy_live, pending_requests, requested_action, storage_path
-from .repository import Repository
+from .repository import SAVED, Repository
 from .snapshot import DB_NAME, BackupError, Source, addon_inventory
 
 ONE_WAY = ("AnkiWeb and this computer cannot be merged automatically. Nothing was changed. "
@@ -41,9 +41,10 @@ def check_ready(col):
         raise BackupError("Wait for Anki to finish syncing and check the active profile.")
 
 
-def repository_name(key):
-    """The private repository last confirmed in the AnkiSync window."""
-    return (mw.addonManager.getConfig(__name__) or {}).get("repositories", {}).get(key, "")
+def repository_name(repo):
+    """The private repository chosen for this profile. Older versions kept it in the add-on config."""
+    config = mw.addonManager.getConfig(__name__) or {}
+    return repo.remote() or config.get("repositories", {}).get(repo.root.name, "")
 
 
 def current_source():
@@ -140,9 +141,9 @@ def _status(finished):
 def _back_up(finished, push=False):
     col, source = mw.col, current_source()
     repo = Repository(storage_path(source.database.parent))
-    name = repository_name(repo.root.name) if push else ""
+    name = repository_name(repo) if push else ""
     if push and not name:
-        raise BackupError("Choose Back Up & Push once in the AnkiSync window to confirm the repository.")
+        raise BackupError("Choose a private repository first: ankisync connect owner/repository")
 
     def save():
         check_ready(col)
@@ -150,7 +151,7 @@ def _back_up(finished, push=False):
 
     def saved(future):
         oid, _, created = future.result()
-        message = "Backed up locally." if created else "The local backup is already up to date."
+        message = SAVED[created]
         if not push:
             finished(message, True)
             return

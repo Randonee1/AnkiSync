@@ -23,6 +23,7 @@ from .snapshot import (ADDONS, DB_NAME, MANIFEST, MEDIA, SCHEMA, BackupError, So
 MAIN = "refs/heads/main"
 REMOTE = "refs/ankisync/download"
 WRITE_LOCK = threading.Lock()
+SAVED = {True: "Backed up locally.", False: "The local backup is already up to date."}
 GITHUB = re.compile(r"(?:(?:https://|git@)github\.com[/:])?([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)")
 
 
@@ -221,6 +222,24 @@ class Repository:
         if digest(destination) != manifest.get("database_sha256"):
             raise BackupError("The collection failed verification.")
         inspect_database(destination)
+
+    def remote(self) -> str:
+        """The private GitHub repository chosen for this profile on this computer."""
+        try:
+            return github_repo((self.root / "remote").read_text(encoding="utf-8"))
+        except (FileNotFoundError, BackupError):
+            return ""
+
+    def remember(self, name: str) -> str:
+        name = github_repo(name)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (self.root / "remote").write_text(name + "\n", encoding="utf-8")
+        return name
+
+    def connect(self, name: str) -> str:
+        """Choose the push destination without a window. Refuse public repositories."""
+        _check_private(github_repo(name))
+        return self.remember(name)
 
     def push(self, name: str, commit: str):
         repo = github_repo(name)

@@ -31,6 +31,10 @@ _STATE = """SELECT mod, scm, usn,
             (SELECT count(*) FROM revlog NOT INDEXED) FROM col"""
 
 
+class NoAnswer(BackupError):
+    """No running add-on picked up the request."""
+
+
 def storage_path(folder: Path) -> Path:
     folder = folder.resolve()
     key = hashlib.sha256(str(folder).encode()).hexdigest()[:16]
@@ -175,10 +179,10 @@ def request_action(folder: Path, action: str, timeout=1800.0) -> str:
         raise ValueError(action)
     session = open_session(folder)
     if not session:
-        raise BackupError("Open this profile in Anki first.")
+        raise NoAnswer("Open this profile in Anki first.")
     with _ask(session, action, timeout) as reply:
         if reply is None:
-            raise BackupError("No answer from Anki. Open this profile with the latest AnkiSync add-on.")
+            raise NoAnswer("No answer from Anki. Open this profile with the latest AnkiSync add-on.")
         message = json.loads((reply / "message.json").read_text(encoding="utf-8"))
         if (reply / "failed").exists():
             raise BackupError(message)

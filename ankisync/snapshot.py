@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 SCHEMA = 1
 DB_NAME = "collection.anki2"
 MEDIA = "collection.media"

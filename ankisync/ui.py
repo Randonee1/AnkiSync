@@ -204,9 +204,7 @@ class Panel(QDialog):
         self.busy = False
         self.profile = mw.pm.name
         self.folder = Path(mw.pm.profileFolder()).resolve()
-        root = storage_path(self.folder)
-        self.key = root.name
-        self.repo = Repository(root)
+        self.repo = Repository(storage_path(self.folder))
         self.setWindowTitle(f"AnkiSync — {self.profile}")
         self.setObjectName("AnkiSync")
         dark = theme_manager.night_mode
@@ -319,7 +317,7 @@ class Panel(QDialog):
         self.remote.setToolTip("Paste a GitHub URL or enter owner/repository.")
         self.remote.setAccessibleName("Private GitHub repository")
         self.remote.setClearButtonEnabled(True)
-        self.remote.setText(service.repository_name(self.key))
+        self.remote.setText(service.repository_name(self.repo))
         self.remote.textChanged.connect(self._buttons)
         layout.addWidget(self.remote)
         layout.addSpacing(8)
@@ -414,10 +412,7 @@ class Panel(QDialog):
         msg.exec()
 
     def _remember(self, name):
-        self.remote.setText(name)
-        config = mw.addonManager.getConfig(__name__) or {}
-        config.setdefault("repositories", {})[self.key] = name
-        mw.addonManager.writeConfig(__name__, config)
+        self.remote.setText(self.repo.remember(name))
 
     def _repo_name(self):
         try:

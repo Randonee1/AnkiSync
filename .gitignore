@@ -12,6 +12,7 @@
 !/ankisync/changes.py
 !/ankisync/command.py
 !/ankisync/compare_ui.py
+!/ankisync/headless.py
 !/ankisync/live.py
 !/ankisync/manifest.json
 !/ankisync/repository.py

@@ -1,6 +1,6 @@
 {
   "package": "ankisync",
   "name": "AnkiSync",
-  "human_version": "0.4.0",
+  "human_version": "0.5.0",
   "min_point_version": 250207
 }
