@@ -8,7 +8,7 @@ from pathlib import Path
 from aqt import mw
 from aqt.qt import (
     QAction, QColor, QDesktopServices, QDialog, QFileDialog, QHBoxLayout,
-    QIcon, QLabel, QLineEdit, QLinearGradient, QListWidget, QListWidgetItem,
+    QIcon, QInputDialog, QLabel, QLineEdit, QLinearGradient, QListWidget, QListWidgetItem,
     QMessageBox, QPainter, QPainterPath, QPen, QPixmap, QPushButton,
     QRectF, QSize, QStackedWidget, Qt, QUrl, QVBoxLayout, QWidget,
 )
@@ -321,7 +321,7 @@ class Panel(QDialog):
         self.remote.textChanged.connect(self._buttons)
         layout.addWidget(self.remote)
         layout.addSpacing(8)
-        self.notice = _label("Uses SSH and the main branch.")
+        self.notice = _label("Uses SSH. Each computer has its own branch.")
         self.notice.setAlignment(Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.notice)
         layout.addStretch()
@@ -367,7 +367,7 @@ class Panel(QDialog):
         active = bool(self.remote.text().strip())
         self.push.setEnabled(active)
         self.download.setEnabled(active)
-        self.notice.setText("Uses SSH and the main branch.")
+        self.notice.setText("Uses SSH. Each computer has its own branch.")
 
     def _begin(self, button, progress):
         """Lock the window during one operation. Call the result to unlock it."""
@@ -387,7 +387,7 @@ class Panel(QDialog):
 
     def _run(self, worker, completed, button=None, progress="", collection=False):
         if self.pages.currentWidget() == self.cloud:
-            self.notice.setText("Uses SSH and the main branch.")
+            self.notice.setText("Uses SSH. Each computer has its own branch.")
         end = self._begin(button, progress)
 
         def done(future):
@@ -553,7 +553,17 @@ class Panel(QDialog):
                 self._remember(name)
                 self.notice.setText("Copy downloaded and verified.")
                 self._reveal(path)
-            self._run(lambda: self.repo.download(name, parent), done, self.download, "Downloading…")
+
+            def choose(branches):
+                branch = (branches or ["main"])[0]
+                if len(branches) > 1:
+                    branch, chosen = QInputDialog.getItem(
+                        self, "Download Copy", "Each computer has its own backups. Choose one:", branches, 0, False)
+                    if not chosen:
+                        return
+                self._run(lambda: self.repo.download(name, parent, branch), done, self.download, "Downloading…")
+
+            self._run(lambda: self.repo.backups(name), choose, self.download, "Connecting…")
 
     def open_storage(self):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.repo.root)))

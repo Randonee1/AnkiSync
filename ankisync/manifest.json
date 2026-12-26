@@ -1,6 +1,7 @@
 {
   "package": "ankisync",
   "name": "AnkiSync",
-  "human_version": "0.5.0",
+  "human_version": "0.6.0",
+  "homepage": "https://github.com/Randonee1/AnkiSync",
   "min_point_version": 250207
 }

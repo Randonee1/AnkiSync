@@ -8,6 +8,7 @@
 /ankisync/*
 !/ankisync/__init__.py
 !/ankisync/__main__.py
+!/ankisync/addons.py
 !/ankisync/config.json
 !/ankisync/changes.py
 !/ankisync/command.py
@@ -21,6 +22,7 @@
 !/ankisync/ui.py
 !/tests/
 /tests/*
+!/tests/test_addons.py
 !/tests/test_ankisync.py
 !/tests/test_changes.py
 !/tests/test_command.py

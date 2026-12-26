@@ -8,7 +8,7 @@ from pathlib import Path
 from anki.errors import Interrupted
 from aqt import appVersion, gui_hooks, mw
 from aqt.qt import QFileSystemWatcher, QTimer
-from aqt.utils import tr
+from aqt.utils import tooltip, tr
 
 from .live import answer, copy_live, pending_requests, requested_action, storage_path
 from .repository import SAVED, Repository
@@ -18,18 +18,39 @@ ONE_WAY = ("AnkiWeb and this computer cannot be merged automatically. Nothing wa
            "Back up first, then click Sync in Anki's main window and choose which copy to keep.")
 
 _syncing = False
+_synced = False  # A sync has finished, but its media may still be on the way.
+_closing = False
+_uploaded_to = ""  # The repository that was checked and used since Anki started.
 _session = None
 _watcher = None
 
 
 def _sync_start():
-    global _syncing
-    _syncing = True
+    global _syncing, _synced
+    _syncing, _synced = True, False
 
 
 def _sync_finish():
-    global _syncing
-    _syncing = False
+    global _syncing, _synced
+    _syncing, _synced = False, True
+
+
+def _media_changed(running):
+    """Anki follows every successful sync with media. Its end is the moment for a complete backup."""
+    global _synced
+    if _synced and not running:
+        _synced = False
+        _automatic_backup()
+
+
+def _profile_closing():
+    global _closing
+    _closing = True
+
+
+def _collection_loaded(_col):
+    global _closing
+    _closing = False
 
 
 def is_syncing():
@@ -157,15 +178,44 @@ def _back_up(finished, push=False):
             return
 
         def pushed(future):
+            global _uploaded_to
             if future.exception():
                 finished(f"{message} GitHub push failed.\n{future.exception()}", False)
             else:
+                _uploaded_to = name
                 finished(f"{message} Pushed to {name}.", True)
+                _background(repo.tidy, lambda _: None, finished, uses_collection=False)
 
         # Uploading does not need the collection, so reviews can continue.
         _background(lambda: repo.push(name, oid), pushed, finished, uses_collection=False)
 
     _background(save, saved, finished, uses_collection=True)
+
+
+def _automatic_backup():
+    """Back up quietly after a sync. Only mention problems."""
+    col = mw.col
+    repo = Repository(storage_path(Path(mw.pm.profileFolder())))
+    if not col or not repo.automatic:
+        return
+    name = repository_name(repo)
+
+    def finished(message, ok):
+        repo.problem = "" if ok else message
+        if not ok:
+            tooltip("AnkiSync: " + message, period=8000)
+
+    try:
+        if _closing:
+            # The collection closes right after this. Save first, then leave the upload to Git.
+            repo.save(current_source(), collection=col)
+            if name and name == _uploaded_to:
+                repo.push_after_exit(name)
+            repo.problem = ""
+        else:
+            _back_up(finished, push=bool(name))
+    except Exception as exc:
+        finished(str(exc) or type(exc).__name__, False)
 
 
 def _background(work, done, finished, *, uses_collection):
@@ -271,5 +321,8 @@ def _start_session():
 def install():
     gui_hooks.sync_will_start.append(_sync_start)
     gui_hooks.sync_did_finish.append(_sync_finish)
+    gui_hooks.media_sync_did_start_or_stop.append(_media_changed)
+    gui_hooks.collection_did_load.append(_collection_loaded)
+    gui_hooks.profile_will_close.append(_profile_closing)
     gui_hooks.profile_did_open.append(_start_session)
     gui_hooks.profile_will_close.append(_stop_session)

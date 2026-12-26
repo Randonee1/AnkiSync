@@ -48,6 +48,21 @@ def find_python():
     raise BackupError(NOT_FOUND)
 
 
+def anki_version() -> str:
+    """The version of the installed Anki app, or nothing if it cannot be found."""
+    with suppress(ImportError):
+        from anki.buildinfo import version
+        return version
+    code = ("import json, sys; sys.path[:0] = json.loads(sys.argv[1]); "
+            "from anki.buildinfo import version; print(version)")
+    try:
+        python, packages = find_python()
+        return subprocess.run([str(python), "-I", "-B", "-c", code, json.dumps(packages)], check=True, text=True,
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=30).stdout.strip()
+    except (BackupError, OSError, subprocess.SubprocessError):
+        return ""
+
+
 def restart(arguments) -> int:
     """Continue the same command in Anki's Python. Isolated mode ignores the current folder."""
     python, packages = find_python()
@@ -176,8 +191,21 @@ def back_up(folder: Path, push=False) -> str:
         repo.push(name, oid)
     except BackupError as exc:
         raise BackupError(f"{SAVED[created]} GitHub push failed.\n{exc}") from exc
+    with suppress(BackupError):
+        repo.tidy()
     return f"{SAVED[created]} Pushed to {name}."
 
 
 def run(folder: Path, action: str) -> str:
-    return sync(folder) if action == "sync" else back_up(folder, push=action == "push")
+    if action != "sync":
+        return back_up(folder, push=action == "push")
+    message = sync(folder)
+    repo = Repository(storage_path(folder))
+    if repo.automatic:
+        try:
+            message += "\n" + back_up(folder, push=bool(repo.remote()))
+            repo.problem = ""
+        except BackupError as exc:
+            repo.problem = str(exc)
+            raise BackupError(f"{message}\n{exc}") from exc
+    return message

@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import zipfile
@@ -156,18 +157,76 @@ class Case(unittest.TestCase):
         self.assertEqual(verify(snapshot), m)
         self.assertEqual(_git(self.remote, "rev-parse", "main"), oid)
 
-    def test_unrelated_history_is_never_force_pushed(self):
+    def test_each_computer_pushes_to_its_own_branch(self):
+        self.init_remote()
+        url = str(self.remote)
+        oid = self.store.save(self.source)[0]
+        self.store._send(url, oid)
+        saved = {}
+        with patch("ankisync.repository.platform.node", return_value="Läptop #2.local"):
+            for number in (2, 3):  # Two computers with the same name.
+                (self.media / "other.txt").write_bytes(b"computer %d" % number)
+                saved[number] = Repository(self.root / f"computer {number}")
+                saved[number]._send(url, saved[number].save(self.source)[0])
+        self.assertEqual(saved[2]._backups(url), ["computers/L-ptop-2", "computers/L-ptop-2-2", "main"])
+        self.assertEqual(_git(self.remote, "rev-parse", "main"), oid)
+        # Later backups continue on the same branches.
+        (self.media / "other.txt").write_bytes(b"later")
+        self.store._send(url, self.store.save(self.source)[0])
+        newer = saved[2].save(self.source)[0]
+        saved[2]._send(url, newer)
+        self.assertEqual(_git(self.remote, "rev-parse", "computers/L-ptop-2"), newer)
+        self.assertEqual(len(self.store._backups(url)), 3)
+        copy = self.store._receive(url, self.root, "computers/L-ptop-2-2")
+        self.assertEqual((copy / self.profile_path / MEDIA / "other.txt").read_bytes(), b"computer 3")
+        with self.assertRaises(BackupError):
+            saved[2].save(replace(self.source, profile="Other profile"))
+
+    def test_git_finishes_an_upload_after_anki_has_closed(self):
+        self.init_remote()
+        with patch("ankisync.repository.ssh_url", lambda _: str(self.remote)):
+            self.assertFalse(self.store.uploaded())
+            self.store._init()
+            self.assertFalse(self.store.push_after_exit("a/b"))
+            first = self.store.save(self.source)[0]
+            self.assertFalse(self.store.push_after_exit("a/b"))  # Nothing was uploaded and checked before.
+            self.store._send(str(self.remote), first)
+            self.assertTrue(self.store.uploaded())
+            (self.media / "new").write_bytes(b"new")
+            latest = self.store.save(self.source)[0]
+            self.assertFalse(self.store.uploaded())
+            self.assertTrue(self.store.push_after_exit("a/b"))
+            for _ in range(100):
+                if self.store.uploaded():
+                    break
+                time.sleep(0.05)
+        self.assertTrue(self.store.uploaded())
+        self.assertEqual(_git(self.remote, "rev-parse", "main"), latest)
+        with patch("ankisync.repository.ssh_url", lambda _: "elsewhere"):
+            self.assertFalse(self.store.push_after_exit("a/other"))
+
+    def test_old_backups_are_packed(self):
+        for number in range(3):
+            (self.media / "new").write_bytes(b"%d" % number)
+            self.store.save(self.source)
+        rows = self.store.history()
+        self.store.tidy()
+        self.assertFalse(list(self.store.git.glob("objects/pack/*.pack")))
+        with patch("ankisync.repository.TIDY_AT", 0):
+            self.store.tidy()
+        self.assertEqual(len(list(self.store.git.glob("objects/pack/*.pack"))), 1)
+        self.assertEqual(self.store.history(), rows)
+
+    def test_repositories_with_other_contents_are_refused(self):
         self.init_remote()
         oid = self.store.save(self.source)[0]
-        self.store._send(str(self.remote), oid)
-        (self.media / "other.txt").write_bytes(b"on another computer")
-        second = Repository(self.root / "another")
-        newer = second.save(self.source)[0]
-        with self.assertRaises(BackupError):
-            second._send(str(self.remote), newer)
-        self.assertEqual(_git(self.remote, "rev-parse", "main"), oid)
-        with self.assertRaises(BackupError):
-            second.save(replace(self.source, profile="Other profile"))
+        tree = _git(self.remote, "hash-object", "-t", "tree", "-w", "--stdin")
+        other = _git(self.remote, "commit-tree", tree, "-m", "A project")
+        for branch, message in (("main", "other files"), ("master", "empty private repository")):
+            _git(self.remote, "update-ref", "refs/heads/" + branch, other)
+            with self.assertRaisesRegex(BackupError, message):
+                self.store._send(str(self.remote), oid)
+            _git(self.remote, "update-ref", "-d", "refs/heads/" + branch)
 
     def test_legacy_history_uses_english_without_rewriting_commits(self):
         oid, _, _ = self.store.save(self.source)

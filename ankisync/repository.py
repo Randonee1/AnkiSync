@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 import shutil
 import sqlite3
@@ -21,7 +22,11 @@ from .snapshot import (ADDONS, DB_NAME, MANIFEST, MEDIA, SCHEMA, BackupError, So
                        build, component, digest, inspect_database, profile_folder, verify)
 
 MAIN = "refs/heads/main"
+COMPUTERS = "refs/heads/computers/"
+ADDON_BRANCH = "refs/heads/addons"
 REMOTE = "refs/ankisync/download"
+UPLOADED = "refs/ankisync/uploaded"  # The last commit that reached GitHub.
+TIDY_AT = 50 * 1024  # Loose objects in KiB. Each backup adds a full copy until Git packs them.
 WRITE_LOCK = threading.Lock()
 SAVED = {True: "Backed up locally.", False: "The local backup is already up to date."}
 GITHUB = re.compile(r"(?:(?:https://|git@)github\.com[/:])?([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)")
@@ -41,17 +46,20 @@ def github_repo(text: str) -> str:
     return match[1] + "/" + match[2]
 
 
+def _https():
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except (ImportError, OSError):
+        return ssl.create_default_context()
+
+
 def _check_private(repo: str):
     """An unauthenticated lookup of a private repository should return 404."""
     url = "https://api.github.com/repos/" + github_repo(repo)
     try:
-        try:
-            import certifi
-            context = ssl.create_default_context(cafile=certifi.where())
-        except (ImportError, OSError):
-            context = ssl.create_default_context()
         req = urllib.request.Request(url, headers={"User-Agent": "AnkiSync"})
-        with urllib.request.urlopen(req, timeout=12, context=context):
+        with urllib.request.urlopen(req, timeout=12, context=_https()):
             raise BackupError("This repository is public. Choose a private repository to protect your collection.")
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
@@ -61,7 +69,18 @@ def _check_private(repo: str):
         raise BackupError(f"Could not check repository visibility on GitHub. {exc}") from exc
 
 
-def _git(directory: Path, *args: str, work: Path = None, timeout=120, output=None) -> str:
+def ssh_url(repo: str) -> str:
+    return "git@github.com:" + github_repo(repo) + ".git"
+
+
+def computer_name() -> str:
+    """This computer's name, limited to characters that are safe in a branch name."""
+    name = platform.node().partition(".")[0]
+    return re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-")[:40] or "computer"
+
+
+def _command(directory: Path, args, work: Path = None):
+    """A Git command line that ignores personal settings, and its environment."""
     # Finder-launched applications may not have Homebrew on PATH.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     if os.name != "nt":
@@ -82,9 +101,15 @@ def _git(directory: Path, *args: str, work: Path = None, timeout=120, output=Non
     if work:
         cmd.append("--work-tree=" + str(work))
         env["GIT_INDEX_FILE"] = str(work.parent / "index")
+    return cmd + list(args), env
+
+
+def _git(directory: Path, *args: str, work: Path = None, timeout=120, output=None, data: bytes = None) -> str:
+    cmd, env = _command(directory, args, work)
     try:
-        result = subprocess.run(cmd + list(args), cwd=str(work or directory.parent),
-                                stdin=subprocess.DEVNULL, stdout=output or subprocess.PIPE,
+        source = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
+        result = subprocess.run(cmd, cwd=str(work or directory.parent),
+                                **source, stdout=output or subprocess.PIPE,
                                 stderr=subprocess.PIPE, env=env,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                                 timeout=timeout)
@@ -98,6 +123,12 @@ def _git(directory: Path, *args: str, work: Path = None, timeout=120, output=Non
             raise BackupError("The remote has changed. Download a copy before pushing again.")
         raise BackupError("Git failed. " + (msg[-560:] or args[0]))
     return "" if output else result.stdout.decode("utf-8", "replace").strip()
+
+
+def _heads(directory: Path, url: str) -> dict:
+    """Branches on the remote and their latest commits."""
+    refs = _git(directory, "ls-remote", "--heads", "--", url)
+    return {line.split()[1]: line.split()[0] for line in refs.splitlines()}
 
 
 def _head(directory: Path) -> str:
@@ -244,31 +275,132 @@ class Repository:
     def push(self, name: str, commit: str):
         repo = github_repo(name)
         _check_private(repo)
-        self._send("git@github.com:" + repo + ".git", commit)
+        self._send(ssh_url(repo), commit)
 
     def _send(self, url: str, commit: str):
         if not commit or commit != _head(self.git):
             raise BackupError("The local version changed. Create another backup before pushing.")
-        refs = _git(self.git, "ls-remote", "--heads", "--", url)
-        remote = {line.split()[1]: line.split()[0] for line in refs.splitlines()}
-        if remote and MAIN not in remote:
-            raise BackupError("Choose an empty private repository or one with AnkiSync backups on main.")
-        if remote.get(MAIN) == commit:
-            return
-        if remote and remote[MAIN] not in _git(self.git, "rev-list", commit).splitlines():
-            raise BackupError("The remote main branch has different changes. Download a copy before pushing.")
-        # A normal, non-forced push still protects against races after ls-remote.
-        _git(self.git, "push", "--", url, commit + ":" + MAIN, timeout=300)
+        remote = _heads(self.git, url)
+        branch = self._branch(url, remote, commit)
+        # Git remembers the destination, so push_after_exit can use it without further questions.
+        if self._destination() != url:
+            _git(self.git, "update-ref", "-d", UPLOADED)
+        _git(self.git, "config", "remote.private.url", url)
+        _git(self.git, "config", "remote.private.fetch", f"+{branch}:{UPLOADED}")
+        _git(self.git, "config", "remote.private.push", f"{MAIN}:{branch}")
+        if remote.get(branch) == commit:
+            _git(self.git, "update-ref", UPLOADED, commit)
+        else:
+            # A normal, non-forced push still protects against races after ls-remote.
+            _git(self.git, "push", "private", commit + ":" + branch, timeout=300)
 
-    def download(self, name: str, destination: Path) -> Path:
-        return self._receive("git@github.com:" + github_repo(name) + ".git", destination)
+    def _destination(self) -> str:
+        return _git(self.git, "config", "--default", "", "--get", "remote.private.url")
 
-    def _receive(self, url: str, destination: Path) -> Path:
+    def push_after_exit(self, name: str) -> bool:
+        """Let Git upload on its own while Anki closes. Only repeats an earlier upload's destination."""
+        if self._destination() != ssh_url(name) or not self._commit_at(UPLOADED) or self.uploaded():
+            return False
+        cmd, env = _command(self.git, ["push", "--quiet", "private"])
+        own = {"start_new_session": True} if os.name == "posix" else {
+            "creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
+        subprocess.Popen(cmd, cwd=str(self.root), env=env, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **own)
+        return True
+
+    def _commit_at(self, ref: str) -> str:
+        return _git(self.git, "for-each-ref", "--format=%(objectname)", ref)
+
+    def uploaded(self) -> bool:
+        """Whether the latest local backup is known to be on GitHub."""
+        head = _head(self.git) if (self.git / "HEAD").is_file() else ""
+        return bool(head) and self._commit_at(UPLOADED) == head
+
+    def tidy(self) -> None:
+        """Pack old backups now and then. Similar collections then take very little space."""
+        counts = dict(line.split(": ") for line in _git(self.git, "count-objects", "-v").splitlines())
+        if int(counts["size"]) > TIDY_AT:
+            _git(self.git, "-c", "pack.windowMemory=256m", "-c", "pack.threads=2", "gc", "--quiet", timeout=1800)
+
+    # Automatic backups
+
+    @property
+    def automatic(self) -> bool:
+        """Whether to back up after every sync with AnkiWeb."""
+        return (self.root / "automatic").is_file()
+
+    @automatic.setter
+    def automatic(self, on: bool) -> None:
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if on:
+            (self.root / "automatic").touch()
+        else:
+            for name in ("automatic", "problem"):
+                (self.root / name).unlink(missing_ok=True)
+
+    @property
+    def problem(self) -> str:
+        """Why the last automatic backup failed, or nothing."""
+        try:
+            return (self.root / "problem").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return ""
+
+    @problem.setter
+    def problem(self, text: str) -> None:
+        if text:
+            (self.root / "problem").write_text(text, encoding="utf-8")
+        else:
+            (self.root / "problem").unlink(missing_ok=True)
+
+    def _branch(self, url: str, remote: dict, commit: str) -> str:
+        """Each computer keeps its own backup branch, so several can share one repository."""
+        backups = [ref for ref in remote if ref == MAIN or ref.startswith(COMPUTERS)]
+        known = set(_git(self.git, "rev-list", commit).splitlines())
+        for ref in backups:
+            if remote[ref] in known:
+                return ref
+        if not remote:
+            return MAIN
+        if MAIN in remote and not self._is_backup(url):
+            raise BackupError("This repository contains other files. Choose a private repository just for AnkiSync.")
+        if not backups and ADDON_BRANCH not in remote:
+            raise BackupError("Choose an empty private repository or one with AnkiSync backups.")
+        name = branch = COMPUTERS + computer_name()
+        number = 2
+        while branch in remote:
+            branch = f"{name}-{number}"
+            number += 1
+        return branch
+
+    def _is_backup(self, url: str) -> bool:
+        """Look at the file names on the remote main branch without downloading its files."""
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            bare = Path(tmp) / "main.git"
+            _git(bare, "init", "--bare", "--quiet", str(bare))
+            _git(bare, "fetch", "--no-tags", "--depth=1", "--filter=blob:none", "--", url,
+                 MAIN + ":" + REMOTE, timeout=300)
+            names = _git(bare, "ls-tree", "--name-only", REMOTE).splitlines()
+            return {MANIFEST, "profiles"} <= set(names)
+
+    def backups(self, name: str) -> list:
+        """Backups on GitHub, one branch per computer."""
+        self._init()
+        return self._backups(ssh_url(name))
+
+    def _backups(self, url: str) -> list:
+        return [ref.partition("refs/heads/")[2] for ref in sorted(_heads(self.git, url))
+                if ref == MAIN or ref.startswith(COMPUTERS)]
+
+    def download(self, name: str, destination: Path, branch="main") -> Path:
+        return self._receive(ssh_url(name), destination, branch)
+
+    def _receive(self, url: str, destination: Path, branch="main") -> Path:
         # Use a disposable repository. An untrusted remote cannot change local history.
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
             bare = Path(tmp) / "download.git"
             _git(bare, "init", "--bare", "--quiet", str(bare))
             _git(bare, "fetch", "--no-tags", "--depth=1", "--", url,
-                 MAIN + ":" + REMOTE, timeout=300)
+                 "refs/heads/" + branch + ":" + REMOTE, timeout=300)
             return _export(bare, _git(bare, "rev-parse", REMOTE), destination)

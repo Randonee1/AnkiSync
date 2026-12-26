@@ -120,6 +120,20 @@ class CommandTests(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             command.main(["--base", str(self.base), "connect"])
 
+    def test_automatic_backups_are_switched_and_shown_in_status(self):
+        repo = Repository(live.storage_path(self.folder))
+        self.assertNotIn("every sync", self.run_command()[1])
+        self.assertIn("ankisync connect", self.run_command("auto", "on")[1])
+        self.assertTrue(repo.automatic)
+        repo.problem = "Offline.\nTry again."
+        out = self.run_command()[1]
+        self.assertIn("None yet, runs after every sync\nProblem  Offline.\n         Try again.", out)
+        self.run_command("auto", "off")
+        self.assertEqual((repo.automatic, repo.problem), (False, ""))
+        for wrong in (["auto"], ["auto", "maybe"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                command.main(["--base", str(self.base), *wrong])
+
     def test_status_shows_local_changes_and_an_open_profile(self):
         other = self.profile("Other", mod=9, ls=5)
         self.assertIn("waiting to sync", self.run_command("--profile", "Other")[1])
@@ -282,13 +296,37 @@ class HeadlessTests(unittest.TestCase):
         repo = Repository(live.storage_path(self.folder))
         repo.remember("alice/anki-data")
         with patch.object(Repository, "save", return_value=("abc", {}, True)) as save, \
-                patch.object(Repository, "push") as push:
+                patch.object(Repository, "push") as push, patch.object(Repository, "tidy"):
             self.assertEqual(headless.run(self.folder, "push"), "Backed up locally. Pushed to alice/anki-data.")
             push.assert_called_once_with("alice/anki-data", "abc")
             self.assertEqual(save.call_args[0][0].profile, "学习")
             push.side_effect = BackupError("offline")
             with self.assertRaisesRegex(BackupError, "Backed up locally. GitHub push failed."):
                 headless.run(self.folder, "push")
+
+
+    def test_sync_is_followed_by_a_backup_when_automatic(self):
+        repo = Repository(live.storage_path(self.folder))
+        with patch.object(Repository, "save", return_value=("abc", {}, True)) as save, \
+                patch.object(Repository, "push") as push, patch.object(Repository, "tidy"):
+            self.sync()
+            save.assert_not_called()
+            repo.automatic = True
+            self.assertEqual(self.sync(), "Synced with AnkiWeb.\nBacked up locally.")
+            push.assert_not_called()
+            repo.remember("alice/anki-data")
+            self.assertIn("Pushed to alice/anki-data.", self.sync())
+            push.side_effect = BackupError("offline")
+            with self.assertRaisesRegex(BackupError, "(?s)Synced with AnkiWeb.*offline"):
+                self.sync()
+            self.assertIn("offline", repo.problem)
+            push.side_effect = None
+            self.sync()
+            self.assertEqual(repo.problem, "")
+            self.out.required, saved = 2, save.call_count
+            with self.assertRaises(BackupError):
+                self.sync()
+            self.assertEqual(save.call_count, saved)
 
 
 class Timer:
@@ -333,7 +371,7 @@ class SyncTests(unittest.TestCase):
             "anki": module("anki"), "anki.errors": module("anki.errors", Interrupted=self.Interrupted),
             "aqt": module("aqt", appVersion="25.02.7", gui_hooks=self.hooks, mw=mw),
             "aqt.qt": module("aqt.qt", QFileSystemWatcher=MagicMock(), QTimer=Timer),
-            "aqt.utils": module("aqt.utils", tr=tr),
+            "aqt.utils": module("aqt.utils", tr=tr, tooltip=MagicMock()),
         }
         patcher = patch.dict(sys.modules, modules)
         patcher.start()
@@ -396,6 +434,79 @@ class SyncTests(unittest.TestCase):
         with self.assertRaisesRegex(BackupError, "log in"):
             self.service.sync(None)
         self.mw.col.sync_collection.assert_not_called()
+
+    def automatic(self):
+        """Run hooks in Anki's order: sync, then media. Returns the mocked repository methods."""
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        folder = Path(root.name).resolve() / "Anki2/Study"
+        folder.mkdir(parents=True)
+        self.mw.pm.profileFolder.return_value = str(folder)
+        self.mw.pm.collectionPath.return_value = str(folder / DB_NAME)
+        self.mw.pm.name = "Study"
+        self.mw.col.media.dir.return_value = str(folder / MEDIA)
+        self.mw.addonManager.all_addon_meta.return_value = []
+        self.mw.addonManager.getConfig.return_value = {}
+        self.mw.taskman.run_in_background.side_effect = lambda work, on_done, **_: self.in_background(work, on_done)
+        repo = Repository(live.storage_path(folder))
+        methods = {name: MagicMock() for name in ("save", "push", "push_after_exit", "tidy")}
+        methods["save"].return_value = ("abc", {}, True)
+        patcher = patch.multiple(Repository, **methods)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return repo, SimpleNamespace(**methods)
+
+    def anki_syncs(self):
+        self.service._sync_start()
+        self.service._media_changed(True)
+        self.service._sync_finish()
+        self.service._media_changed(False)
+
+    def test_backups_follow_complete_syncs_only_when_automatic(self):
+        repo, calls = self.automatic()
+        repo.remember("alice/anki-data")
+        self.anki_syncs()
+        calls.save.assert_not_called()
+        repo.automatic = True
+        self.anki_syncs()
+        calls.save.assert_called_once()
+        calls.push.assert_called_once_with("alice/anki-data", "abc")
+        self.service._media_changed(True)  # A periodic media check without a sync.
+        self.service._media_changed(False)
+        calls.save.assert_called_once()
+        self.service.tooltip.assert_not_called()
+
+    def test_automatic_problems_are_mentioned_and_cleared(self):
+        repo, calls = self.automatic()
+        repo.remember("alice/anki-data")
+        repo.automatic = True
+        calls.push.side_effect = BackupError("offline")
+        self.anki_syncs()
+        self.assertIn("offline", repo.problem)
+        self.service.tooltip.assert_called_once()
+        calls.push.side_effect = None
+        self.anki_syncs()
+        self.assertEqual(repo.problem, "")
+        self.mw.col.media.dir.side_effect = OSError("disk")
+        self.anki_syncs()
+        self.assertEqual(repo.problem, "disk")
+
+    def test_closing_saves_at_once_and_leaves_the_upload_to_git(self):
+        repo, calls = self.automatic()
+        repo.remember("alice/anki-data")
+        repo.automatic = True
+        self.service._profile_closing()
+        self.anki_syncs()
+        self.mw.taskman.run_in_background.assert_not_called()
+        calls.save.assert_called_once()
+        calls.push_after_exit.assert_not_called()  # Not checked for public access yet.
+        self.service._collection_loaded(None)
+        self.anki_syncs()
+        calls.push.assert_called_once()
+        self.service._profile_closing()
+        self.anki_syncs()
+        calls.push_after_exit.assert_called_once_with("alice/anki-data")
+        calls.push.assert_called_once()
 
     def test_push_requires_a_chosen_repository(self):
         self.mw.addonManager.getConfig.return_value = {}
